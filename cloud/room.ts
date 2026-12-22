@@ -96,18 +96,43 @@ export class Room extends DurableObject<Env> {
     const panels = this.sockets().filter((ws) => {
       const a = ws.deserializeAttachment();
       return (
-        a?.kind === "panel" && this.allowed(a.user) && a.expires > Date.now()
+        a?.kind === "player" && this.allowed(a.user) && a.expires > Date.now()
       );
     });
-    return panels.sort(
-      (a, b) => a.deserializeAttachment().at - b.deserializeAttachment().at,
-    )[0];
+    return panels.sort((a, b) => {
+      const first = a.deserializeAttachment();
+      const second = b.deserializeAttachment();
+      return (
+        first.at - second.at || first.playerKey.localeCompare(second.playerKey)
+      );
+    })[0];
+  }
+  receiving() {
+    return (
+      !!this.master() &&
+      this.sockets().some((ws) => {
+        const a = ws.deserializeAttachment();
+        return (
+          a.kind === "panel" && this.allowed(a.user) && a.expires > Date.now()
+        );
+      })
+    );
+  }
+  playback() {
+    const a = this.master()?.deserializeAttachment();
+    const state = a?.playback;
+    return state?.id === this.s.queue[0]?.id &&
+      state?.video === this.s.queue[0]?.video
+      ? state
+      : undefined;
   }
   broadcast() {
     const s = this.s,
       sockets = this.sockets(),
       master = this.master(),
       obs = sockets.some((ws) => ws.deserializeAttachment()?.kind === "widget");
+    const playback = this.playback();
+    const playing = !!playback?.playing && !s.paused && !s.status.outage;
     const {
       widgetKey,
       cache,
@@ -121,7 +146,7 @@ export class Room extends DurableObject<Env> {
       const a = ws.deserializeAttachment();
       try {
         if (a.kind === "widget") {
-          ws.send(JSON.stringify(safeWidget(s, !!master)));
+          ws.send(JSON.stringify({ ...safeWidget(s, !!master), playing }));
           continue;
         }
         if (!this.allowed(a.user) || a.expires <= Date.now()) {
@@ -140,6 +165,9 @@ export class Room extends DurableObject<Env> {
             moderators: owner ? moderators : [],
             widgetKey: owner ? widgetKey : undefined,
             master: ws === master,
+            playerKey: ws === master ? a.playerKey : null,
+            playback: playback ?? null,
+            playing,
             obs,
             full: full(s),
             quota: quota(s),
@@ -182,7 +210,7 @@ export class Room extends DurableObject<Env> {
   async sync(force = false) {
     const s = this.s;
     try {
-      await this.twitch.sync(!!this.master() && s.verified, force);
+      await this.twitch.sync(this.receiving() && s.verified, force);
       if (s.active) {
         s.status.twitch = s.verified ? "on" : "limited";
         s.status.error = "";
@@ -393,9 +421,11 @@ export class Room extends DurableObject<Env> {
           ws = pair[1];
         const kind = widget
           ? "widget"
-          : u.searchParams.has("compact")
-            ? "compact"
-            : "panel";
+          : u.searchParams.has("player")
+            ? "player"
+            : u.searchParams.has("compact")
+              ? "compact"
+              : "panel";
         this.ctx.acceptWebSocket(ws, [kind]);
         ws.serializeAttachment({
           kind,
@@ -403,14 +433,9 @@ export class Room extends DurableObject<Env> {
           session: req.headers.get("X-Session"),
           at: Date.now(),
           expires: Number(req.headers.get("X-Expires")),
+          playerKey: kind === "player" ? random() : undefined,
         });
-        if (kind === "panel") {
-          await this.schedule(60000);
-          if (s.active) {
-            await this.sync();
-            await this.persist();
-          }
-        }
+        if (kind !== "widget") await this.schedule(s.active ? 100 : 60000);
         this.broadcast();
         return new Response(null, {
           status: 101,
@@ -423,13 +448,24 @@ export class Room extends DurableObject<Env> {
       if (raw.length > 32000) return error("Слишком большой запрос");
       const d = JSON.parse(raw);
       if (typeof d.a !== "string") return error("Нет команды");
-      if (
-        ["ended", "failed"].includes(d.a) &&
-        (!this.master() ||
-          this.master().deserializeAttachment().session !==
-            req.headers.get("X-Session"))
-      )
-        return error("Нет активного плеера", 403);
+      if (["ended", "failed"].includes(d.a) || d.playerKey !== undefined) {
+        const player = this.master()?.deserializeAttachment();
+        if (
+          !player ||
+          player.session !== req.headers.get("X-Session") ||
+          player.playerKey !== d.playerKey
+        )
+          return error("Нет активного плеера", 403);
+        const track = s.queue[0];
+        if (!track || d.id !== track.id || d.video !== track.video)
+          return json({ revision: s.revision, stale: true });
+        if (
+          d.a === "failed" &&
+          !track.local &&
+          ![2, 5, 100, 101, 150].includes(d.code)
+        )
+          return error("Код не завершает заказ");
+      }
       if (d.a === "rotate") {
         if (!owner) return error("Только владелец", 403);
         const key = random();
@@ -483,7 +519,12 @@ export class Room extends DurableObject<Env> {
       }
       this.added = s.history.length - n;
       await this.persist();
-      await this.after();
+      if (["ended", "failed"].includes(d.a)) {
+        this.broadcast();
+        await this.schedule(100);
+      } else {
+        await this.after();
+      }
       return json({
         revision: s.revision,
         message:
@@ -501,8 +542,48 @@ export class Room extends DurableObject<Env> {
       await this.load();
       const s = this.s,
         t = s.queue[0];
-      if (!t || ws !== this.master() || s.paused) return;
-      const m = JSON.parse(data);
+      if (ws !== this.master()) return;
+      let m;
+      try {
+        m = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (!m || typeof m !== "object") return;
+      if (m.type === "playback") {
+        if (m.id !== (t?.id ?? null) || m.video !== (t?.video ?? null)) return;
+        if (
+          ![
+            "playing",
+            "buffering",
+            "paused",
+            "hidden",
+            "blocked",
+            "ready",
+            "ended",
+            "loading",
+            "error",
+            "waiting",
+            "idle",
+          ].includes(m.state)
+        )
+          return;
+        const a = ws.deserializeAttachment();
+        ws.serializeAttachment({
+          ...a,
+          playback: {
+            id: m.id,
+            video: m.video,
+            state: m.state,
+            playing: m.state === "playing" && m.visibility === "visible",
+            visibility: m.visibility === "visible" ? "visible" : "hidden",
+            yt: Number.isInteger(m.yt) ? m.yt : null,
+          },
+        });
+        this.broadcast();
+        return;
+      }
+      if (!t || s.paused || !this.playback()?.playing) return;
       if (
         m.id !== t.id ||
         m.video !== t.video ||
@@ -534,7 +615,7 @@ export class Room extends DurableObject<Env> {
     await this.serialize(async () => {
       await this.load();
       this.broadcast();
-      if (!this.master()) await this.schedule(1000);
+      if (!this.receiving()) await this.schedule(1000);
     });
   }
   async webSocketError(ws: WebSocket) {
@@ -560,7 +641,7 @@ export class Room extends DurableObject<Env> {
         if (s.active) {
           if (kind === rewardEvent) {
             const accepting = s.cfg.accepting;
-            s.cfg.accepting = recover || (accepting && !!this.master());
+            s.cfg.accepting = recover || (accepting && this.receiving());
             await tw.receive(event, this.youtube);
             s.cfg.accepting = accepting;
           } else if (kind === chatEvent) await tw.command(event, this.youtube);
