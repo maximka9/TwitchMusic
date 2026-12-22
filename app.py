@@ -113,6 +113,7 @@ s["cfg"] = defaults | s["cfg"]
 s["widget"] = widget | s["widget"]
 admin = secrets.token_urlsafe(32)
 revision = 0
+updates = asyncio.Event()
 watchers = set()
 player = None
 listener = None
@@ -149,8 +150,13 @@ def persist():
 
 def save():
     global revision
+    c = s["cfg"]
+    if c["volume"] and not c["mute"]:
+        c["lastVolume"] = c["volume"]
     persist()
     revision += 1
+    updates.set()
+    updates.clear()
 
 
 def current():
@@ -176,7 +182,10 @@ def control(action):
     elif action in ("up", "down"):
         c["volume"] = max(0, min(100, c["volume"] + (5 if action == "up" else -5)))
     elif action == "mute":
-        c["mute"] = not c["mute"]
+        if c["mute"] or not c["volume"]:
+            c.update(volume=c["lastVolume"], mute=False)
+        else:
+            c.update(lastVolume=c["volume"], mute=True)
     elif action == "widget":
         c["hidden"] = not c["hidden"]
     elif action == "prev":
@@ -461,6 +470,7 @@ def snapshot(public):
     return {k: v for k, v in s.items() if k not in ("cache", "recent")} | dict(
         status=api.status,
         finding=t.get("id") in searching,
+        revision=revision,
         obs=bool(watchers),
         full=full(s),
         prompt=prompt,
@@ -494,7 +504,8 @@ async def socket(ws: WebSocket):
                 last = marker
             else:
                 await ws.send_json(dict(pos=s["pos"]))
-            await asyncio.sleep(0.35)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(updates.wait(), 0.35)
     except Exception:
         pass
     finally:
@@ -541,6 +552,7 @@ def update(obj, data):
 
 
 searching = set()
+slider_writes = {}
 
 
 async def playback_failure(t, code):
@@ -598,6 +610,18 @@ async def playback_failure(t, code):
 async def action(d: dict):
     global revision
     a = d["a"]
+    # Two requests from the same tab may arrive out of order.
+    if (
+        a in ("seek", "cfg")
+        and isinstance(d.get("client"), str)
+        and type(d.get("sequence")) is int
+    ):
+        key = (d["client"], a)
+        if d["sequence"] <= slider_writes.get(key, 0):
+            return dict(revision=revision)
+        if len(slider_writes) >= 256 and key not in slider_writes:
+            slider_writes.pop(next(iter(slider_writes)))
+        slider_writes[key] = d["sequence"]
     c = s["cfg"]
     q = s["queue"]
     t = current()
@@ -618,7 +642,15 @@ async def action(d: dict):
             return await playback_failure(t, int(d.get("code", 0)))
         if a == "ended" and t.get("id") in searching:
             return {}
+        if a == "seek" and (
+            not t
+            or d.get("id", t["id"]) != t["id"]
+            or d.get("video", t["video"]) != t["video"]
+        ):
+            return dict(revision=revision)
         if a == "tick":
+            if d.get("seek") != s.get("seek"):
+                return {}
             if t and t["id"] == d["id"] and not s["paused"]:
                 if not t.get("local") and d["value"] > s["pos"]:
                     api.failures = 0
@@ -676,6 +708,7 @@ async def action(d: dict):
                     type(v) == int and v < (-1 if k == "interrupt" else 0)
                     for k, v in data.items()
                 )
+                or not 1 <= data.get("lastVolume", 1) <= 100
                 or data.get("volume", 0) > 100
                 or not data.get("cost", 1)
             ):
@@ -717,6 +750,7 @@ async def action(d: dict):
         elif a == "seek" and t:
             s["pos"] = min(t["seconds"], max(0, int(d["value"])))
             s["seek"] = uid()
+            s["seekSource"] = d.get("source", "")
         elif a == "move" and x in q:
             switching = (d["index"] == 0) != (x is t)
             if switching:
@@ -811,7 +845,7 @@ async def action(d: dict):
             control(a)
             return {}
         save()
-        return {}
+        return dict(revision=revision)
     except (ValueError, KeyError, IndexError, TypeError) as e:
         raise HTTPException(400, str(e))
 

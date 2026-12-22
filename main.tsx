@@ -71,8 +71,11 @@ const url = (x: any) =>
   x.local ? "/media/" + x.video : "https://youtu.be/" + x.video;
 async function api(a: string, data: any = {}) {
   try {
+    if (a === "seek" || (a === "cfg" && data.data?.volume !== undefined))
+      data = { ...data, client: source, sequence: ++sliderSequence };
     const r = await fetch("/api", {
       method: "POST",
+      keepalive: a === "cfg" || a === "seek",
       headers: { ...auth, "Content-Type": "application/json" },
       body: JSON.stringify({ a, ...data }),
     });
@@ -154,12 +157,88 @@ function yt(): Promise<any> {
       throw e;
     }));
 }
+const source = crypto.randomUUID();
+let sliderSequence = 0;
+type Sound = { volume: number; mute: boolean; lastVolume: number };
+let desired: Sound | undefined;
+let scrubbing = false;
+
+// Keep the preview until a snapshot includes the last acknowledged write.
+function useSlider<T>(
+  remote: T,
+  write: (value: T) => Promise<any>,
+  preview: (value: T) => void,
+) {
+  const [draft, setDraft] = useState<T>();
+  const pending = useRef<{ value: T; revision: number; dirty: boolean } | null>(
+    null,
+  );
+  const dragging = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
+  const [, refresh] = useState(0);
+  const flush = () => {
+    clearTimeout(timer.current);
+    const job = pending.current;
+    if (!job?.dirty) return;
+    job.dirty = false;
+    write(job.value).then((response) => {
+      if (pending.current !== job) return;
+      job.revision = response?.revision ?? -1;
+      refresh((n) => n + 1);
+    });
+  };
+  const change = (value: T, instant = false) => {
+    preview(value);
+    setDraft(value);
+    pending.current = { value, revision: Infinity, dirty: true };
+    clearTimeout(timer.current);
+    if (instant) flush();
+    else timer.current = window.setTimeout(flush, 150);
+  };
+  useEffect(() => {
+    if (
+      !dragging.current &&
+      pending.current &&
+      s.revision >= pending.current.revision
+    ) {
+      pending.current = null;
+      setDraft(undefined);
+    }
+  });
+  useEffect(() => {
+    const leave = () => flush();
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      leave();
+    };
+  }, []);
+  const end = () => {
+    dragging.current = false;
+    flush();
+    refresh((n) => n + 1);
+  };
+  return {
+    active: draft !== undefined,
+    value: draft ?? remote,
+    change,
+    events: {
+      onPointerDown: (e: React.PointerEvent<HTMLInputElement>) => {
+        dragging.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+      },
+      onLostPointerCapture: end,
+      onPointerUp: end,
+      onPointerCancel: end,
+      onBlur: end,
+      onKeyUp: end,
+    },
+  };
+}
 function Player({ x, clip = false }: any) {
   let ref = useRef<HTMLDivElement>(null),
     p = useRef<any>(null);
   const paused = s.paused,
-    vol = c.volume,
-    mute = c.mute,
     pos = s.pos;
   useEffect(() => {
     let alive = true,
@@ -198,14 +277,17 @@ function Player({ x, clip = false }: any) {
       if (local) p.current.pause();
       else p.current.pauseVideo();
     }
-    function volume() {
+    function volume(sound: Sound = desired ?? c) {
+      const level = clip ? 0 : sound.volume;
+      const silent = clip || s.panic || sound.mute || level === 0;
       if (local) {
-        p.current.volume = (c.volume ?? 60) / 100;
-        p.current.muted = clip || c.mute;
+        if (silent) p.current.muted = true;
+        p.current.volume = level / 100;
+        if (!silent) p.current.muted = false;
       } else {
-        p.current.setVolume(c.volume ?? 60);
-        if (clip || c.mute) p.current.mute();
-        else p.current.unMute();
+        if (silent) p.current.mute();
+        p.current.setVolume(level);
+        if (!silent) p.current.unMute();
       }
     }
     function start(obj: any) {
@@ -220,6 +302,8 @@ function Player({ x, clip = false }: any) {
     if (local) {
       const v = document.createElement("video");
       host.append(v);
+      v.muted = true;
+      v.volume = 0;
       v.controls = !clip;
       v.src = url(x);
       v.onloadedmetadata = () => start(v);
@@ -239,7 +323,12 @@ function Player({ x, clip = false }: any) {
           host.append(el);
           new YT.Player(el, {
             videoId: x.video,
-            playerVars: { playsinline: 1, origin: location.origin },
+            playerVars: {
+              autoplay: 0,
+              mute: 1,
+              playsinline: 1,
+              origin: location.origin,
+            },
             events: {
               onReady: (e: any) => start(e.target),
               onError: (e: any) => fail(Number(e.data) || 0),
@@ -259,7 +348,7 @@ function Player({ x, clip = false }: any) {
         .catch(() => fail());
     const timer = setInterval(() => {
       if (failed) return;
-      if (s.paused) changed = Date.now();
+      if (s.paused || scrubbing) changed = Date.now();
       if (!ready) {
         if (Date.now() - changed > 45000) fail();
         return;
@@ -273,8 +362,8 @@ function Player({ x, clip = false }: any) {
       if (clip) {
         volume();
         if (Math.abs(now - s.pos) > 2) seek(s.pos);
-      } else if (!s.paused && Number.isFinite(now))
-        api("tick", { id, video: x.video, value: now });
+      } else if (!scrubbing && !s.paused && Number.isFinite(now))
+        api("tick", { id, video: x.video, value: now, seek: s.seek });
     }, 1000);
     return () => {
       alive = false;
@@ -294,25 +383,195 @@ function Player({ x, clip = false }: any) {
       } else if (paused) v.pauseVideo();
       else v.playVideo();
     } else if (engine?.id === x.id) {
-      engine.volume();
       if (paused) engine.pause();
       else engine.play();
     }
-  }, [paused, vol, mute]);
+  }, [paused]);
   useEffect(() => {
-    if (!clip && p.current && engine?.id === x.id) engine.seek(pos);
+    if (
+      !clip &&
+      !scrubbing &&
+      s.seekSource !== source &&
+      p.current &&
+      engine?.id === x.id
+    )
+      engine.seek(pos);
   }, [s.seek]);
   useEffect(() => {
-    if (!clip && p.current && paused && pos === 0) engine?.seek(0);
+    if (!clip && !scrubbing && p.current && paused && pos === 0)
+      engine?.seek(0);
   }, [pos, paused]);
   return <div ref={ref} className="video" />;
 }
-function jump(n: number) {
-  n = Math.min(t.seconds, Math.max(0, n));
-  engine?.seek(n);
-  api("seek", { value: n });
+function Progress() {
+  const track = t;
+  const max = track?.seconds || 1;
+  const slider = useSlider<number>(
+    s.pos,
+    (n) =>
+      api("seek", {
+        id: track?.id,
+        video: track?.video,
+        value: n,
+        source: engine ? source : "",
+      }),
+    (n) => {
+      scrubbing = true;
+      engine?.seek(n);
+    },
+  );
+  useEffect(() => {
+    scrubbing = slider.active;
+  }, [slider.active]);
+  useEffect(
+    () => () => {
+      scrubbing = false;
+    },
+    [],
+  );
+  return (
+    <div className="row">
+      <small>{time(slider.value)}</small>
+      <input
+        aria-label="Перемотка"
+        type="range"
+        disabled={!track}
+        min="0"
+        max={max}
+        value={slider.value}
+        {...slider.events}
+        onMouseMove={(e) =>
+          (e.currentTarget.title = time(
+            (e.nativeEvent.offsetX / e.currentTarget.clientWidth) * max,
+          ))
+        }
+        onChange={(e) => slider.change(+e.target.value)}
+      />
+      <small>{time(track?.seconds)}</small>
+    </div>
+  );
 }
-function controls() {
+function SoundControls() {
+  const slider = useSlider<Sound>(
+    { volume: c.volume, mute: c.mute, lastVolume: c.lastVolume },
+    (value) => api("cfg", { data: value }),
+    (value) => {
+      desired = value;
+      engine?.volume(value);
+    },
+  );
+  const { volume, mute, lastVolume } = slider.value;
+  const [editing, edit] = useState(false);
+  const wheel = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (
+      desired?.volume === volume &&
+      desired.mute === mute &&
+      desired.lastVolume === lastVolume &&
+      !s.panic
+    )
+      return;
+    desired = { volume, mute, lastVolume };
+    engine?.volume(desired);
+  }, [volume, mute, lastVolume, s.panic]);
+  useEffect(
+    () => () => {
+      desired = undefined;
+    },
+    [],
+  );
+  function change(raw: number, instant = false) {
+    const n = Math.max(0, Math.min(100, Math.round(raw)));
+    slider.change(
+      {
+        volume: n,
+        mute,
+        lastVolume: mute ? lastVolume : n || volume || lastVolume,
+      },
+      instant,
+    );
+  }
+  function toggle() {
+    if (s.panic) return;
+    slider.change(
+      mute || !volume
+        ? { volume: lastVolume, mute: false, lastVolume }
+        : { volume, mute: true, lastVolume: volume },
+      true,
+    );
+  }
+  useEffect(() => {
+    const node = wheel.current!;
+    const handle = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.deltaY)
+        change((desired?.volume ?? volume) - Math.sign(e.deltaY) * 2);
+    };
+    node.addEventListener("wheel", handle, { passive: false });
+    return () => node.removeEventListener("wheel", handle);
+  });
+  return (
+    <>
+      {button("Звук", mute || !volume ? VolumeX : Volume2, toggle)}
+      <input
+        aria-label="Громкость"
+        type="range"
+        min="0"
+        max="100"
+        ref={wheel}
+        value={volume}
+        {...slider.events}
+        onChange={(e) => change(+e.target.value)}
+      />
+      {editing ? (
+        <input
+          aria-label="Процент громкости"
+          type="number"
+          min="0"
+          max="100"
+          autoFocus
+          defaultValue={volume}
+          style={{ width: 60, padding: 3 }}
+          onFocus={(e) => e.target.select()}
+          onBlur={(e) => {
+            if (e.target.value !== "") change(+e.target.value, true);
+            edit(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+            if (e.key === "Escape") {
+              e.currentTarget.value = "";
+              e.currentTarget.blur();
+            }
+          }}
+        />
+      ) : (
+        <button
+          title="Ввести громкость"
+          style={{
+            padding: 0,
+            width: "3ch",
+            fontVariantNumeric: "tabular-nums",
+          }}
+          onClick={() => edit(true)}
+        >
+          {volume}
+        </button>
+      )}
+    </>
+  );
+}
+function Controls() {
+  function jump(n: number) {
+    const value = Math.min(t.seconds, Math.max(0, n));
+    engine?.seek(value);
+    api("seek", {
+      value,
+      id: t.id,
+      video: t.video,
+      source: engine ? source : "",
+    });
+  }
   return (
     <footer>
       <div className="row now">
@@ -352,32 +611,10 @@ function controls() {
             api("stop");
           })}
         </div>
-        <div className="row">
-          <small>{time(s.pos)}</small>
-          <input
-            type="range"
-            min="0"
-            max={t?.seconds || 1}
-            value={s.pos}
-            onMouseMove={(e) =>
-              (e.currentTarget.title = time(
-                (e.nativeEvent.offsetX / e.currentTarget.clientWidth) *
-                  (t?.seconds || 0),
-              ))
-            }
-            onChange={(e) => jump(+e.target.value)}
-          />
-          <small>{time(t?.seconds)}</small>
-        </div>
+        <Progress key={t?.id + ":" + t?.video} />
       </div>
       <div className="row sound">
-        {button("Звук", c.mute ? VolumeX : Volume2, () => api("mute"))}
-        <input
-          type="range"
-          value={c.volume}
-          onChange={(e) => cfg({ volume: +e.target.value })}
-        />
-        {c.volume}
+        <SoundControls />
         {button("Виджет OBS", Monitor, () => api("widget"), !c.hidden)}
         <button
           className="danger"
@@ -1702,7 +1939,7 @@ function App() {
           )}
         </div>
       </main>
-      {controls()}
+      <Controls />
       {exitDialog && (
         <div className="modal">
           <section role="dialog" aria-modal="true">

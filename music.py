@@ -28,6 +28,7 @@ defaults = dict(
     refund=True,
     skip="Спросить",
     volume=65,
+    lastVolume=65,
     mute=False,
     accepting=False,
     auto=True,

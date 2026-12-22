@@ -84,6 +84,16 @@ try {
     .locator("input[type=file]")
     .setInputFiles({ name: "test.wav", mimeType: "audio/wav", buffer: wav });
   await page.waitForSelector("video");
+  await page.locator(".sound input[type=range]").fill("0");
+  await page.waitForFunction(() => {
+    const v = document.querySelector("video");
+    return v.muted && v.volume === 0;
+  });
+  await page.locator(".sound input[type=range]").fill("37");
+  await page.waitForFunction(() => {
+    const v = document.querySelector("video");
+    return !v.muted && v.volume === 0.37;
+  });
   const widget = await browser.newPage();
   await widget.goto("http://127.0.0.1:18765/widget");
   await widget.getByText("test.wav").waitFor({ timeout: 5000 });
