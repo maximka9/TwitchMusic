@@ -4,7 +4,7 @@ import httpx, keyring, websockets
 from music import full, resolve, finish, uid, quota
 
 ORIGIN = "http://127.0.0.1:8765"
-CALLBACK = ORIGIN + "/callback"
+CALLBACK = "http://localhost:8765/callback"
 AUTH = "https://id.twitch.tv/oauth2/"
 REWARD = "channel_points/custom_rewards"
 REDEEM = REWARD + "/redemptions"

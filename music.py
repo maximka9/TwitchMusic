@@ -37,6 +37,12 @@ defaults = dict(
     interrupt=-1,
     accent="#8b5cf6",
     startup=False,
+    closeTab=True,
+    exitDelay=10,
+    stayBackground=False,
+    openBrowser=True,
+    restoreQueue=True,
+    autoResume=False,
     greeting="@{user}, «{title}» в очереди №{number}, ожидание ~{wait} мин.",
     rejection="@{user}, {reason}. Баллы возвращены.",
 )

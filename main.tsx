@@ -20,6 +20,7 @@ import {
   Plus,
   Shuffle,
   Trash2,
+  Power,
   PanelLeft,
   Music2,
   RotateCcw,
@@ -694,7 +695,13 @@ const labels: any = {
   background: "Фоновый плейлист",
   interrupt: "Переключение, с (−1 до конца)",
   accent: "Акцент",
-  startup: "Запуск с Windows",
+  startup: "Запускать вместе с Windows",
+  closeTab: "Закрывать приложение при закрытии вкладки",
+  exitDelay: "Задержка перед завершением, с",
+  stayBackground: "Продолжать работу в фоновом режиме",
+  openBrowser: "Открывать браузер при запуске",
+  restoreQueue: "Восстанавливать очередь при запуске",
+  autoResume: "Автоматически продолжать воспроизведение",
   greeting: "Добавление",
   rejection: "Возврат",
   mode: "Режим",
@@ -756,7 +763,17 @@ function fields(obj: any, keys: string[], action = "cfg") {
     <div className="fields">
       {keys.map((k) => {
         const val = obj[k],
-          change = (v: any) => api(action, { data: { [k]: v } });
+          change = (v: any) => {
+            if (
+              k === "restoreQueue" &&
+              !v &&
+              !confirm(
+                "При следующем запуске очередь и заявки на проверке будут отменены с возвратом баллов. Продолжить?",
+              )
+            )
+              return;
+            return api(action, { data: { [k]: v } });
+          };
         return (
           <label key={k}>
             {action == "widgetStyle" && k == "size"
@@ -807,7 +824,7 @@ function SettingsPage() {
     <>
       <section>
         <h2>Подключения</h2>
-        <p>Адрес перенаправления Twitch · {location.origin}/callback</p>
+        <p>Адрес перенаправления Twitch · http://localhost:8765/callback</p>
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -870,7 +887,11 @@ function SettingsPage() {
           "Правила заказов",
           "search shorts live premiere adult embed review refund skip region",
         ],
-        ["Приложение", "accent startup background interrupt"],
+        ["Приложение", "accent background interrupt"],
+        [
+          "Система",
+          "closeTab exitDelay stayBackground startup openBrowser restoreQueue autoResume",
+        ],
         ["Чат Twitch", "chat greeting rejection"],
       ].map(([title, keys]) => (
         <section key={title}>
@@ -1402,7 +1423,10 @@ function App() {
   const [page, set] = useState(location.pathname.slice(1)),
     [collapsed, fold] = useState(false),
     [toast, msg] = useState(""),
+    [exitDialog, askExit] = useState(false),
+    [exited, setExited] = useState(false),
     [offline, off] = useState(true);
+  const quitting = useRef(false);
   const [, render] = useState({});
   send = render;
   const timer = useRef<any>(null);
@@ -1433,7 +1457,7 @@ function App() {
       };
       ws.onclose = () => {
         off(true);
-        setTimeout(connect, 1600);
+        if (!quitting.current) setTimeout(connect, 1600);
       };
     }
     connect();
@@ -1445,6 +1469,12 @@ function App() {
     window.scrollTo(0, 0);
   }
   if (publicView) return offline ? null : <Card data={s} />;
+  if (exited)
+    return (
+      <div className="empty">
+        Работа CAMCA Music завершена. Вкладку можно закрыть.
+      </div>
+    );
   if (offline)
     return (
       <div className="empty">
@@ -1492,6 +1522,10 @@ function App() {
           >
             <Maximize2 size={18} />
             <span>Компактный режим</span>
+          </button>
+          <button title="Выйти из приложения" onClick={() => askExit(true)}>
+            <Power size={18} />
+            <span>Выйти из приложения</span>
           </button>
           <button onClick={() => fold(!collapsed)}>
             <PanelLeft size={18} />
@@ -1556,6 +1590,7 @@ function App() {
             </button>
           </p>
         )}
+        {s.status.oauthError && <p role="alert">{s.status.oauthError}</p>}
         {s.status.error && <p>{s.status.error}</p>}
         {s.panic && (
           <button className="danger" onClick={() => api("resume")}>
@@ -1647,7 +1682,31 @@ function App() {
         </div>
       </main>
       {controls()}
-      {s.prompt && s.prompt == t?.id && (
+      {exitDialog && (
+        <div className="modal">
+          <section role="dialog" aria-modal="true">
+            <h2>Завершить работу CAMCA Music?</h2>
+            <p>
+              Воспроизведение будет остановлено, приём заказов приостановлен.
+              Очередь и настройки сохранятся.
+            </p>
+            <button onClick={() => askExit(false)}>Отмена</button>
+            <button
+              className="danger"
+              onClick={async () => {
+                if (await api("shutdown")) {
+                  quitting.current = true;
+                  engine?.pause();
+                  setExited(true);
+                }
+              }}
+            >
+              Завершить работу
+            </button>
+          </section>
+        </div>
+      )}
+      {!exitDialog && s.prompt && s.prompt == t?.id && (
         <div className="modal">
           <section>
             <h2>Пропустить трек?</h2>

@@ -21,9 +21,48 @@ from music import (
     limits,
     enqueue,
 )
-from twitch import Services, ORIGIN
+from twitch import Services, ORIGIN, CALLBACK
 
 testing = "--self-test" in sys.argv
+desktop = __name__ == "__main__" and not testing
+if desktop:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    signal_handle = kernel.CreateEventW(
+        None, False, False, r"Local\CAMCAMusic.Open.8765"
+    )
+    if not signal_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:
+        kernel.SetEvent(signal_handle)
+        kernel.CloseHandle(signal_handle)
+        sys.exit(0)
+    import socket as net
+
+    bound = net.socket()
+    bound.setsockopt(net.SOL_SOCKET, net.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        bound.bind(("127.0.0.1", 8765))
+    except OSError:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "Порт 8765 занят. Закройте старую версию CAMCA Music через трей.",
+            "CAMCA Music",
+            16,
+        )
+        sys.exit(1)
 if testing:
     import tempfile
 
@@ -42,7 +81,7 @@ row = db.execute("SELECT data FROM settings WHERE id=1").fetchone()
 s = initial()
 if row:
     s.update(json.loads(row[0]))
-    with sqlite3.connect(root / "backup.db") as backup:
+    with contextlib.closing(sqlite3.connect(root / "backup.db")) as backup:
         db.backup(backup)
 db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,data TEXT NOT NULL)")
 db.execute(
@@ -225,32 +264,123 @@ async def background():
         await asyncio.sleep(0.5)
 
 
+class Lifecycle:
+    def __init__(self):
+        self.tabs = set()
+        self.empty_since = None
+        self.auth_until = 0
+        self.closing = False
+        self.restart = False
+
+    def join(self, ws):
+        self.tabs.add(ws)
+        self.empty_since = None
+
+    def leave(self, ws):
+        if ws in self.tabs:
+            self.tabs.remove(ws)
+            if not self.tabs:
+                self.empty_since = time.monotonic()
+
+    def due(self, c):
+        if (
+            self.tabs
+            or self.empty_since is None
+            or c["stayBackground"]
+            or not c["closeTab"]
+        ):
+            return False
+        return (
+            time.monotonic() >= max(self.empty_since, self.auth_until) + c["exitDelay"]
+        )
+
+    def stop(self, restart=False):
+        if self.closing:
+            return
+        self.closing = True
+        self.restart = restart
+        if desktop or testing:
+            server.should_exit = True
+
+
+life = Lifecycle()
+icon = None
+
+
+async def supervise():
+    while True:
+        if desktop and kernel.WaitForSingleObject(signal_handle, 0) == 0:
+            life.empty_since = None
+            threading.Thread(target=open_panel, daemon=True).start()
+        if life.due(s["cfg"]):
+            life.stop()
+            return
+        await asyncio.sleep(0.1)
+
+
+def restore():
+    c = s["cfg"]
+    if not c["restoreQueue"]:
+        for item in s["queue"][:] + s["pending"][:]:
+            finish(s, item, "Пропущен", True)
+        s["pos"] = 0
+    if s["queue"]:
+        s["paused"] = s["panic"] or not c["autoResume"]
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    global api, loop
+    global api, loop, tray_thread
     loop = asyncio.get_running_loop()
     api = Services(s, save, control)
     tasks = [
         asyncio.create_task(fn())
         for fn in (api.events, api.monitor, api.maintain, background)
     ]
-    if __name__ == "__main__" and not testing:
+    if desktop or testing:
+        restore()
+        tasks.append(asyncio.create_task(supervise()))
+    if desktop:
         with contextlib.suppress(Exception):
             register()
-        threading.Timer(1, open_panel).start()
-    yield
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    if s["account"] and s["rewardId"]:
+        tray_thread = threading.Thread(target=tray, daemon=True)
+        tray_thread.start()
+        if s["cfg"]["openBrowser"]:
+            loop.call_later(
+                0.6,
+                lambda: (
+                    threading.Thread(target=open_panel, daemon=True).start()
+                    if not life.closing
+                    else None
+                ),
+            )
+    try:
+        yield
+    finally:
+        life.closing = True
+        if listener:
+            with contextlib.suppress(Exception):
+                listener.stop()
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks, timeout=1)
+        if s["account"] and s["rewardId"]:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(3):
+                    await api.reward(True)
+        save()
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(api.reward(True), 5)
-    save()
-    await api.http.aclose()
+            async with asyncio.timeout(1):
+                await api.http.aclose()
+        if icon:
+            with contextlib.suppress(Exception):
+                icon.stop()
+                tray_thread.join(1)
+        db.close()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
 
 @app.middleware("http")
@@ -267,17 +397,33 @@ async def protect(req: Request, call_next):
 
 
 @app.get("/callback")
-async def callback(state: str, code: str):
-    if not api.nonce or not secrets.compare_digest(state, api.nonce):
-        raise HTTPException(403)
+async def callback(state: str = "", code: str = "", error: str = ""):
+    if (
+        not api.nonce
+        or not secrets.compare_digest(state.encode(), api.nonce.encode())
+        or time.monotonic() > life.auth_until
+    ):
+        return PlainTextResponse(
+            "Недействительный или устаревший запрос Twitch. Повторите вход из настроек CAMCA Music.",
+            403,
+        )
     api.nonce = ""
     try:
-        await api.authorize(code)
-    except Exception:
-        return PlainTextResponse(
-            "Ошибка Twitch. Проверьте Client ID, Secret и адрес перенаправления.", 400
-        )
-    return RedirectResponse("/settings")
+        if error or not code:
+            reason = {
+                "access_denied": "Вы отменили вход в Twitch.",
+                "redirect_mismatch": f"Зарегистрируйте в Twitch адрес {CALLBACK}.",
+            }.get(error, "Twitch не передал код авторизации.")
+        else:
+            try:
+                await api.authorize(code)
+                reason = ""
+            except Exception:
+                reason = f"Не удалось войти в Twitch. Проверьте сеть, Client ID, Client Secret и адрес {CALLBACK}."
+        api.status["oauthError"] = reason
+        return RedirectResponse(ORIGIN + "/settings", status_code=303)
+    finally:
+        life.auth_until = time.monotonic()
 
 
 def snapshot(public):
@@ -329,6 +475,8 @@ async def socket(ws: WebSocket):
         watchers.add(ws)
     elif await asyncio.wait_for(ws.receive_text(), 5) != admin:
         return await ws.close()
+    if not public and not ws.query_params.get("compact"):
+        life.join(ws)
     last = None
     try:
         while True:
@@ -345,6 +493,7 @@ async def socket(ws: WebSocket):
     except Exception:
         pass
     finally:
+        life.leave(ws)
         watchers.discard(ws)
         if player is ws:
             player = None
@@ -420,9 +569,13 @@ async def action(d: dict):
             api.failure()
             if api.status.get("outage"):
                 return {}
+        if a == "shutdown":
+            loop.call_later(0.15, life.stop)
+            return {}
         if a == "auth":
             if s["account"]:
                 raise ValueError("Сначала отключите Twitch")
+            life.auth_until = time.monotonic() + 900
             return dict(url=api.login())
         if a == "disconnect":
             if s["account"] and s["rewardId"]:
@@ -609,7 +762,18 @@ def open_panel(*args):
     webbrowser.open(ORIGIN + "/#" + admin)
 
 
-def tray(server):
+def tray_command(command):
+    if command in ("exit", "restart"):
+        life.stop(command == "restart")
+    elif command == "orders":
+        s["cfg"]["accepting"] = False
+        save()
+    else:
+        control(command)
+
+
+def tray():
+    global icon
     import pystray
     from PIL import Image, ImageDraw
 
@@ -618,21 +782,25 @@ def tray(server):
     for i, h in enumerate([20, 38, 52, 30, 18]):
         draw.line((12 + i * 10, 32 - h // 2, 12 + i * 10, 32 + h // 2), "white", 6)
 
-    def close(icon, item):
-        server.should_exit = True
-        icon.stop()
+    def dispatch(command):
+        return lambda: loop.call_soon_threadsafe(tray_command, command)
 
     item = pystray.MenuItem
-    pystray.Icon(
+    icon = pystray.Icon(
         "CAMCA",
         im,
         "CAMCA Music",
         pystray.Menu(
             item("Открыть CAMCA Music", open_panel, default=True),
-            item(lambda _: current().get("title", "Нет трека"), None, enabled=False),
-            item("Выход", close),
+            item("Воспроизвести / Пауза", dispatch("toggle")),
+            item("Следующий трек", dispatch("next")),
+            item("Приостановить приём заказов", dispatch("orders")),
+            item("Перезапустить приложение", dispatch("restart")),
+            item("Выход", dispatch("exit")),
         ),
-    ).run()
+    )
+    if not life.closing:
+        icon.run()
 
 
 if __name__ == "__main__":
@@ -646,7 +814,9 @@ if __name__ == "__main__":
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         origin = "http://127.0.0.1:" + str(sock.getsockname()[1])
-        srv = uvicorn.Server(uvicorn.Config(app, access_log=False, log_config=None))
+        server = srv = uvicorn.Server(
+            uvicorn.Config(app, access_log=False, log_config=None)
+        )
         worker = threading.Thread(
             target=srv.run, kwargs={"sockets": [sock]}, daemon=True
         )
@@ -661,15 +831,54 @@ if __name__ == "__main__":
             origin.replace("http:", "ws:") + "/ws?widget=1", origin=ORIGIN, proxy=None
         ) as ws:
             assert "cfg" not in json.loads(ws.recv(timeout=5))
-        srv.should_exit = True
-        worker.join(8)
+
+            def tab():
+                conn = connect(
+                    origin.replace("http:", "ws:") + "/ws",
+                    origin=ORIGIN,
+                    proxy=None,
+                    legacy=True,
+                )
+                conn.send(admin)
+                assert "cfg" in json.loads(conn.recv(timeout=5))
+                return conn
+
+            s["cfg"]["exitDelay"] = 1
+            first, second = tab(), tab()
+            first.close()
+            time.sleep(1.6)
+            assert not life.closing
+            second.close()
+            time.sleep(0.5)
+            third = tab()
+            time.sleep(1.3)
+            assert not life.closing
+            third.close()
+            worker.join(8)
+            assert not worker.is_alive() and life.closing
+        sock.close()
         db.close()
         temp.cleanup()
         sys.exit(0)
     server = uvicorn.Server(
         uvicorn.Config(
-            app, host="127.0.0.1", port=8765, access_log=False, log_config=None
+            app,
+            host="127.0.0.1",
+            port=8765,
+            access_log=False,
+            log_config=None,
+            timeout_graceful_shutdown=2,
         )
     )
-    threading.Thread(target=tray, args=(server,), daemon=True).start()
-    server.run()
+    try:
+        server.run(sockets=[bound])
+    finally:
+        bound.close()
+        kernel.CloseHandle(signal_handle)
+    if life.restart:
+        import subprocess
+
+        args = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            args.append(str(Path(__file__).resolve()))
+        subprocess.Popen(args, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
