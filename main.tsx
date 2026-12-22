@@ -1,0 +1,1616 @@
+﻿import React, { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  AudioLines,
+  House,
+  History,
+  Heart,
+  ListMusic,
+  Shield,
+  Monitor,
+  ChartColumn,
+  Settings,
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  OctagonX,
+  Plus,
+  Shuffle,
+  Trash2,
+  PanelLeft,
+  Music2,
+  RotateCcw,
+  RotateCw,
+  Repeat1,
+  Square,
+  ExternalLink,
+  Search,
+  GripVertical,
+  Radio,
+  Copy,
+  FolderPlus,
+  ArrowUp,
+  ArrowDown,
+  X,
+  UserX,
+  Ban,
+  FileAudio,
+  Maximize2,
+} from "lucide-react";
+import "@fontsource-variable/inter";
+import "./style.css";
+declare global {
+  interface Window {
+    YT: any;
+    onYouTubeIframeAPIReady: any;
+  }
+}
+const publicView = location.pathname == "/widget",
+  compact = location.pathname == "/compact";
+if (location.hash) {
+  sessionStorage.keyToken = location.hash.slice(1);
+  history.replaceState(null, "", location.pathname);
+}
+const auth = { Authorization: "Bearer " + sessionStorage.keyToken };
+let s: any = {},
+  c: any = {},
+  q: any[] = [],
+  t: any,
+  send: any,
+  notify: any,
+  repeat = false,
+  engine: any;
+const time = (n = 0) =>
+  Math.floor(n / 60) + ":" + String(Math.floor(n % 60)).padStart(2, "0");
+const stamp = (x: number) => new Date(x * 1000).toLocaleString("ru-RU");
+const url = (x: any) =>
+  x.local ? "/media/" + x.video : "https://youtu.be/" + x.video;
+async function api(a: string, data: any = {}) {
+  try {
+    const r = await fetch("/api", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ a, ...data }),
+    });
+    if (!r.ok) throw Error((await r.json()).detail);
+    return await r.json();
+  } catch (e) {
+    notify(String(e));
+    return null;
+  }
+}
+const cfg = (data: any) => api("cfg", { data });
+function button(label: string, I: any, fn: any, active = false) {
+  return (
+    <button
+      title={label}
+      aria-label={label}
+      className={active ? "active" : ""}
+      onClick={fn}
+    >
+      <I size={18} />
+    </button>
+  );
+}
+function copy(v: string) {
+  navigator.clipboard.writeText(v).then(() => notify("Скопировано"));
+}
+function download(name: string, data: string) {
+  let a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([data]));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function cover(x: any) {
+  return x?.cover ? (
+    <img className="cover" src={x.cover} />
+  ) : (
+    <span className="cover">
+      <Music2 />
+    </span>
+  );
+}
+function toggleFav(x: any) {
+  return button(
+    "Избранное",
+    Heart,
+    () => api("fav", { id: x.id }),
+    s.favorites.some((v: any) => v.video === x.video),
+  );
+}
+let ytPromise: Promise<any>;
+function yt() {
+  return (ytPromise ??= new Promise((resolve) => {
+    window.onYouTubeIframeAPIReady = () => resolve(window.YT);
+    let el = document.createElement("script");
+    el.src = "https://www.youtube.com/iframe_api";
+    document.head.append(el);
+  }));
+}
+function Player({ x, clip = false }: any) {
+  let ref = useRef<HTMLDivElement>(null),
+    p = useRef<any>(null);
+  const paused = s.paused,
+    vol = c.volume,
+    mute = c.mute,
+    pos = s.pos;
+  useEffect(() => {
+    let alive = true,
+      local = x.local,
+      host = ref.current!,
+      id = x.id,
+      ready = false;
+    function event(a: string) {
+      if (!alive || clip) return;
+      if (a == "ended" && repeat) {
+        seek(0);
+        play();
+        return;
+      }
+      api(a, { id });
+    }
+    function seek(n: number) {
+      if (local) p.current.currentTime = n;
+      else p.current.seekTo(n, true);
+    }
+    function play() {
+      if (local) p.current.play().catch(() => event("pause"));
+      else p.current.playVideo();
+    }
+    function pause() {
+      if (local) p.current.pause();
+      else p.current.pauseVideo();
+    }
+    function volume() {
+      if (local) {
+        p.current.volume = (c.volume ?? 60) / 100;
+        p.current.muted = clip || c.mute;
+      } else {
+        p.current.setVolume(c.volume ?? 60);
+        if (clip || c.mute) p.current.mute();
+        else p.current.unMute();
+      }
+    }
+    function start(obj: any) {
+      if (!alive) return;
+      p.current = obj;
+      ready = true;
+      volume();
+      if (s.pos > 0) seek(s.pos);
+      if (!clip) engine = { seek, play, pause, volume, id };
+      if (!s.paused) play();
+    }
+    if (local) {
+      const v = document.createElement("video");
+      host.append(v);
+      v.controls = !clip;
+      v.src = url(x);
+      v.onloadedmetadata = () => start(v);
+      v.onended = () => event("ended");
+      v.onerror = () => event("failed");
+      v.onpause = () => {
+        if (!v.ended && !s.paused) event("pause");
+      };
+      v.onplay = () => {
+        if (s.paused) event("play");
+      };
+    } else
+      yt().then((YT) => {
+        if (!alive) return;
+        const el = document.createElement("div");
+        host.append(el);
+        new YT.Player(el, {
+          videoId: x.video,
+          playerVars: { playsinline: 1, origin: location.origin },
+          events: {
+            onReady: (e: any) => start(e.target),
+            onError: () => event("failed"),
+            onAutoplayBlocked: () => {
+              event("pause");
+              notify("Нажмите ▶ в плеере");
+            },
+            onStateChange: (e: any) => {
+              if (!ready) return;
+              if (e.data === 0) event("ended");
+              if (e.data === 2 && !s.paused) event("pause");
+              if (e.data === 1 && s.paused) event("play");
+            },
+          },
+        });
+      });
+    const timer = setInterval(() => {
+      if (!ready) return;
+      let now = local ? p.current.currentTime : p.current.getCurrentTime();
+      if (clip) {
+        volume();
+        if (Math.abs(now - s.pos) > 2) seek(s.pos);
+      } else if (!s.paused && Number.isFinite(now))
+        api("tick", { id, value: now });
+    }, 1000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      if (!clip) engine = null;
+      p.current?.destroy?.();
+      p.current = null;
+      host.replaceChildren();
+    };
+  }, [x.id]);
+  useEffect(() => {
+    if (clip && p.current) {
+      let v = p.current;
+      if (x.local) {
+        if (paused) v.pause();
+        else v.play().catch(() => {});
+      } else if (paused) v.pauseVideo();
+      else v.playVideo();
+    } else if (engine?.id === x.id) {
+      engine.volume();
+      if (paused) engine.pause();
+      else engine.play();
+    }
+  }, [paused, vol, mute]);
+  useEffect(() => {
+    if (!clip && p.current && engine?.id === x.id) engine.seek(pos);
+  }, [s.seek]);
+  useEffect(() => {
+    if (!clip && p.current && paused && pos === 0) engine?.seek(0);
+  }, [pos, paused]);
+  return <div ref={ref} className="video" />;
+}
+function jump(n: number) {
+  n = Math.min(t.seconds, Math.max(0, n));
+  engine?.seek(n);
+  api("seek", { value: n });
+}
+function controls() {
+  return (
+    <footer>
+      <div className="row now">
+        {cover(t)}
+        <div className="grow">
+          <b>{t?.title || "Нет воспроизведения"}</b>
+          <small>{t?.user || "CAMCA Music"}</small>
+        </div>
+      </div>
+      <div className="transport">
+        <div className="row center">
+          {button(
+            "Повтор",
+            Repeat1,
+            () => {
+              repeat = !repeat;
+              send({});
+            },
+            repeat,
+          )}
+          {button("−10 сек", RotateCcw, () => t && jump(s.pos - 10))}
+          {button("Предыдущий", SkipBack, () => api("prev"))}
+          <button
+            className="round"
+            onClick={() => {
+              if (s.paused) engine?.play();
+              api("toggle");
+            }}
+          >
+            {s.paused || !t ? <Play /> : <Pause />}
+          </button>
+          {button("Следующий", SkipForward, () => api("next", { id: t?.id }))}
+          {button("+10 сек", RotateCw, () => t && jump(s.pos + 10))}
+          {button("Стоп", Square, () => {
+            engine?.pause();
+            engine?.seek(0);
+            api("stop");
+          })}
+        </div>
+        <div className="row">
+          <small>{time(s.pos)}</small>
+          <input
+            type="range"
+            min="0"
+            max={t?.seconds || 1}
+            value={s.pos}
+            onMouseMove={(e) =>
+              (e.currentTarget.title = time(
+                (e.nativeEvent.offsetX / e.currentTarget.clientWidth) *
+                  (t?.seconds || 0),
+              ))
+            }
+            onChange={(e) => jump(+e.target.value)}
+          />
+          <small>{time(t?.seconds)}</small>
+        </div>
+      </div>
+      <div className="row sound">
+        {button("Звук", c.mute ? VolumeX : Volume2, () => api("mute"))}
+        <input
+          type="range"
+          value={c.volume}
+          onChange={(e) => cfg({ volume: +e.target.value })}
+        />
+        {c.volume}
+        {button("Виджет OBS", Monitor, () => api("widget"), !c.hidden)}
+        <button
+          className="danger"
+          title="Экстренный стоп"
+          onClick={() => {
+            engine?.pause();
+            api("panic");
+          }}
+        >
+          <OctagonX />
+        </button>
+      </div>
+    </footer>
+  );
+}
+function block(x: any, kind: string) {
+  const reason = prompt("Причина блокировки и возврата баллов", "Модерация");
+  if (reason !== null)
+    api("block", {
+      kind,
+      id: x.id,
+      value: kind == "Видео" ? x.video : x.user,
+      reason,
+      minutes: 0,
+    });
+}
+function row(x: any, i: number, mode: string, list = "") {
+  const id = x.id,
+    bill = s.billing[x.rid],
+    waiting = mode == "pending",
+    line = mode == "queue";
+  return (
+    <article
+      key={id + i}
+      draggable={line}
+      onDragStart={(e) => e.dataTransfer.setData("text/plain", id)}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        if (line)
+          api("move", {
+            id: e.dataTransfer.getData("text/plain"),
+            index: i + 1,
+          });
+      }}
+    >
+      <div className="row">
+        {line && (
+          <>
+            <GripVertical size={14} />
+            {i + 1}
+          </>
+        )}
+        {cover(x)}
+        <div className="grow">
+          <b title={x.title}>{x.title || x.query}</b>
+          <small>
+            {x.user} · {stamp(x.at)} · {x.cost} б.
+          </small>
+          {line && (
+            <small>
+              {x.views.toLocaleString("ru")} просмотров · Старт ~
+              {new Date(
+                Date.now() +
+                  1000 *
+                    (q.slice(0, i + 1).reduce((a, b) => a + b.seconds, 0) -
+                      s.pos),
+              ).toLocaleTimeString()}{" "}
+              · {x.status}
+            </small>
+          )}
+          {mode == "history" && (
+            <small>
+              {x.status} {x.reason} ·{" "}
+              {bill?.state == "CANCELED"
+                ? "Баллы возвращены"
+                : bill?.state == "FULFILLED"
+                  ? "Подтверждён"
+                  : bill?.state}
+            </small>
+          )}
+        </div>
+        <small>{time(x.seconds)}</small>
+        {x.video && toggleFav(x)}
+      </div>
+      {waiting && (
+        <div>
+          Запрос «{x.query}»
+          {[x, ...x.choices].map((v: any, n: number) => (
+            <div className="row" key={n}>
+              <a href={url(v)} target="_blank">
+                {v.title}
+              </a>
+              <button onClick={() => api("approve", { id, index: n })}>
+                Одобрить
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {["Ошибка", "Вручную"].includes(bill?.state) && (
+        <button onClick={() => api("retry", { rid: x.rid })}>
+          Повторить расчёт · {bill.target}
+        </button>
+      )}
+      <div className="quick row">
+        {x.video && (
+          <>
+            {!waiting && (
+              <>
+                {button("Сейчас", Play, () =>
+                  line
+                    ? api("move", { id, index: 0 })
+                    : api("replay", { id, place: "now" }),
+                )}
+                {button("Следующим", ArrowUp, () =>
+                  line
+                    ? api("move", { id, index: 1 })
+                    : api("replay", { id, place: "next" }),
+                )}
+                {button("В конец", line ? ArrowDown : Plus, () =>
+                  line
+                    ? api("move", { id, index: q.length })
+                    : api("replay", { id }),
+                )}
+              </>
+            )}
+            {button("В плейлист", FolderPlus, () => {
+              const name = prompt("Название плейлиста");
+              if (name) api("list", { id, name });
+            })}
+            <a href={url(x)} target="_blank">
+              <ExternalLink size={16} />
+            </a>
+            {button("Копировать", Copy, () =>
+              copy(new URL(url(x), location.href).href),
+            )}
+          </>
+        )}
+        {(line || waiting) && (
+          <>
+            {button("Удалить с возвратом", Trash2, () =>
+              api("remove", { id, refund: true }),
+            )}
+            {button(
+              "Без возврата",
+              X,
+              () =>
+                confirm("Удалить без возврата?") &&
+                api("remove", { id, refund: false }),
+            )}
+            {button("Заблокировать видео", Ban, () => block(x, "Видео"))}
+            {button("Заблокировать зрителя", UserX, () => block(x, "Зритель"))}
+          </>
+        )}
+        {mode == "list" &&
+          button("Убрать", Trash2, () => api("list", { name: list, index: i }))}
+      </div>
+    </article>
+  );
+}
+function Queue() {
+  const [pending, set] = useState(false),
+    items = pending ? s.pending : q.slice(1);
+  function clear(refund: boolean, user = false) {
+    const who = user ? prompt("Ник зрителя") : null;
+    if (user && !who) return;
+    const arr = items.filter((x: any) => !who || x.user == who);
+    if (
+      arr.length &&
+      confirm(
+        "Удалить заказов: " +
+          arr.length +
+          ". Вернуть баллов: " +
+          (refund ? arr.reduce((a: number, b: any) => a + b.cost, 0) : 0) +
+          "?",
+      )
+    )
+      api("clear", { refund, ids: arr.map((x: any) => x.id) });
+  }
+  return (
+    <section>
+      <div className="row">
+        <h2 className="grow">
+          Очередь <em>{q.slice(1).length}</em>
+        </h2>
+        {button("Перемешать", Shuffle, () => api("shuffle"))}
+        {button("Сохранить очередь", FolderPlus, () => {
+          let name = prompt("Плейлист");
+          if (name) api("list", { name, all: true });
+        })}
+      </div>
+      <div className="row wrap">
+        <button className={!pending ? "active" : ""} onClick={() => set(false)}>
+          Далее
+        </button>
+        <button className={pending ? "active" : ""} onClick={() => set(true)}>
+          На проверке · {s.pending.length}
+        </button>
+        <label>
+          <input
+            type="checkbox"
+            checked={c.auto}
+            onChange={() => cfg({ auto: !c.auto })}
+          />{" "}
+          Автоплей
+        </label>
+      </div>
+      {items.length ? (
+        items.map((x: any, i: number) =>
+          row(x, i, pending ? "pending" : "queue"),
+        )
+      ) : (
+        <div className="empty">
+          <ListMusic size={36} />
+          <h3>{pending ? "Нет заявок" : "Очередь пуста"}</h3>
+          <small>
+            {pending
+              ? "Здесь появятся спорные запросы"
+              : "Добавьте трек или включите заказы Twitch"}
+          </small>
+        </div>
+      )}
+      {!pending && items.length > 0 && (
+        <details>
+          <summary>Очистить очередь</summary>
+          <button onClick={() => clear(true)}>С возвратом</button>
+          <button onClick={() => clear(false)}>Без возврата</button>
+          <button onClick={() => clear(true, true)}>По зрителю</button>
+        </details>
+      )}
+    </section>
+  );
+}
+function Add() {
+  const [busy, set] = useState(false);
+  return (
+    <form
+      className="row add"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        let form = e.currentTarget;
+        set(true);
+        if (await api("add", Object.fromEntries(new FormData(form))))
+          form.reset();
+        set(false);
+      }}
+    >
+      <Search size={20} />
+      <input
+        required
+        className="grow"
+        name="query"
+        placeholder="Ссылка YouTube или название трека"
+      />
+      <select name="place">
+        <option value="end">В конец</option>
+        <option value="next">Следующим</option>
+        <option value="now">Сейчас</option>
+      </select>
+      <button className="primary" disabled={busy}>
+        {busy ? "…" : <Plus />}
+      </button>
+      <label title="Локальный файл">
+        <FileAudio />
+        <input
+          hidden
+          type="file"
+          accept="audio/*,video/*"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            const v = document.createElement("video");
+            v.src = URL.createObjectURL(file);
+            v.onerror = () => notify("Не удалось прочитать файл");
+            v.onloadedmetadata = async () => {
+              const body = new FormData();
+              body.append("file", file);
+              const r = await fetch(
+                "/api/upload?seconds=" + Math.ceil(v.duration),
+                { method: "POST", headers: auth, body },
+              );
+              if (!r.ok) notify("Ошибка загрузки");
+              URL.revokeObjectURL(v.src);
+            };
+          }}
+        />
+      </label>
+    </form>
+  );
+}
+
+const labels: any = {
+  cost: "Стоимость, баллы",
+  cooldown: "Задержка награды, с",
+  streamMax: "На стрим",
+  viewerMax: "На зрителя за стрим",
+  reward: "Название награды",
+  views: "Минимум просмотров",
+  minimum: "Минимум секунд",
+  maximum: "Максимум секунд",
+  size: "Размер очереди",
+  minutes: "Очередь, мин",
+  active: "Активных на зрителя",
+  repeat: "Повтор через, мин",
+  delay: "Задержка зрителя, с",
+  search: "Поиск по названию",
+  shorts: "Разрешить Shorts",
+  live: "Прямые эфиры",
+  premiere: "Премьеры",
+  adult: "18+",
+  embed: "Разрешить запрет встраивания",
+  review: "Проверять",
+  refund: "Автовозврат",
+  skip: "При пропуске",
+  chat: "Включить чат",
+  region: "Код страны",
+  background: "Фоновый плейлист",
+  interrupt: "Переключение, с (−1 до конца)",
+  accent: "Акцент",
+  startup: "Запуск с Windows",
+  greeting: "Добавление",
+  rejection: "Возврат",
+  mode: "Режим",
+  width: "Ширина",
+  height: "Высота (0 авто)",
+  scale: "Масштаб %",
+  opacity: "Непрозрачность %",
+  bg: "Фон",
+  alpha: "Плотность фона %",
+  radius: "Скругление",
+  pad: "Отступ",
+  shadow: "Тень",
+  border: "Рамка",
+  blur: "Размытие",
+  vertical: "Вертикально",
+  font: "Шрифт",
+  weight: "Толщина",
+  color: "Заголовок",
+  userColor: "Зритель",
+  timeColor: "Время",
+  scroll: "Бегущая строка",
+  speed: "Период, с",
+  cover: "Обложка",
+  title: "Название",
+  artist: "Канал",
+  user: "Ник",
+  avatar: "Аватар",
+  progress: "Прогресс",
+  clock: "Время",
+  left: "Осталось",
+  next: "Далее",
+  count: "Длина очереди",
+  animation: "Появление",
+  duration: "Анимация, мс",
+  toggle: "Пауза",
+  prev: "Назад",
+  up: "Громче",
+  down: "Тише",
+  mute: "Звук",
+  widget: "Виджет",
+  panic: "Экстренный стоп",
+};
+function fields(obj: any, keys: string[], action = "cfg") {
+  const options: any = {
+    review: ["Нет", "Поиск", "Все"],
+    skip: ["Спросить", "Вернуть", "Подтвердить"],
+    background: ["", ...Object.keys(s.lists)],
+    mode: [
+      "Выключен",
+      "Минимальный",
+      "Стандартный",
+      "Расширенный",
+      "С клипом",
+      "Уведомление",
+    ],
+    animation: ["Плавно", "Слева", "Справа", "Сверху", "Снизу"],
+  };
+  return (
+    <div className="fields">
+      {keys.map((k) => {
+        const val = obj[k],
+          change = (v: any) => api(action, { data: { [k]: v } });
+        return (
+          <label key={k}>
+            {action == "widgetStyle" && k == "size"
+              ? "Кегль"
+              : action == "keys" && k == "refund"
+                ? "Возврат"
+                : labels[k]}
+            {options[k] ? (
+              <select value={val} onChange={(e) => change(e.target.value)}>
+                {options[k].map((o: string) => (
+                  <option key={o} value={o}>
+                    {o || "Нет"}
+                  </option>
+                ))}
+              </select>
+            ) : typeof val == "boolean" ? (
+              <input
+                type="checkbox"
+                checked={val}
+                onChange={() => change(!val)}
+              />
+            ) : (
+              <input
+                key={String(val)}
+                type={
+                  typeof val == "number"
+                    ? "number"
+                    : /^#[0-9a-f]{6}$/i.test(val)
+                      ? "color"
+                      : "text"
+                }
+                defaultValue={val}
+                onBlur={(e) => {
+                  let v =
+                    typeof val == "number" ? +e.target.value : e.target.value;
+                  if (v !== val) change(v);
+                }}
+              />
+            )}
+          </label>
+        );
+      })}
+    </div>
+  );
+}
+function SettingsPage() {
+  return (
+    <>
+      <section>
+        <h2>Подключения</h2>
+        <p>Адрес перенаправления Twitch · {location.origin}/callback</p>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const f = e.currentTarget;
+            if (await api("credentials", Object.fromEntries(new FormData(f)))) {
+              notify("Ключи сохранены");
+              f.reset();
+            }
+          }}
+        >
+          <div className="fields">
+            <label>
+              Client ID
+              <input
+                name="client"
+                readOnly={!!s.account.id}
+                defaultValue={s.client}
+              />
+            </label>
+            <label>
+              Client Secret
+              <input
+                type="password"
+                name="secret"
+                placeholder={s.configured ? "Сохранён" : ""}
+              />
+            </label>
+            <label>
+              YouTube API Key
+              <input
+                name="youtube"
+                type="password"
+                placeholder={s.status.youtube != "off" ? "Сохранён" : ""}
+              />
+            </label>
+          </div>
+          <button className="primary">Сохранить ключи</button>
+        </form>
+        {s.account.id ? (
+          <button onClick={() => api("disconnect")}>Отключить Twitch</button>
+        ) : (
+          <button
+            disabled={!s.client || !s.configured}
+            onClick={async () => {
+              let r = await api("auth");
+              if (r) location.href = r.url;
+            }}
+          >
+            Войти через Twitch
+          </button>
+        )}
+        <small>Осталось поисков по локальному счётчику · {s.quota.left}</small>
+      </section>
+      {[
+        [
+          "Награда и лимиты · 0 отключает лимит",
+          "reward cost cooldown streamMax viewerMax views minimum maximum size minutes active repeat delay",
+        ],
+        [
+          "Правила заказов",
+          "search shorts live premiere adult embed review refund skip region",
+        ],
+        ["Приложение", "accent startup background interrupt"],
+        ["Чат Twitch", "chat greeting rejection"],
+      ].map(([title, keys]) => (
+        <section key={title}>
+          <h2>{title}</h2>
+          {fields(c, keys.split(" "))}
+        </section>
+      ))}
+      <section>
+        <details>
+          <summary>Права команд и задержки в секундах</summary>
+          {"song queue next mysong volume skip pause play setvolume refund sr"
+            .split(" ")
+            .map((k) => {
+              const [level, delay] = s.commands[k] || [
+                k == "sr"
+                  ? 2
+                  : +["skip", "pause", "play", "setvolume", "refund"].includes(
+                      k,
+                    ),
+                5,
+              ];
+              const change = (l: number, d: number) =>
+                api("commands", { data: { ...s.commands, [k]: [l, d] } });
+              return (
+                <div key={k} className="row">
+                  <b className="grow">!{k == "setvolume" ? "volume N" : k}</b>
+                  <select
+                    value={level}
+                    onChange={(e) => change(+e.target.value, delay)}
+                  >
+                    {["Все", "Модераторы", "Стример"].map((n, i) => (
+                      <option key={n} value={i}>
+                        {n}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    defaultValue={delay}
+                    onBlur={(e) => change(level, +e.target.value)}
+                  />
+                </div>
+              );
+            })}
+        </details>
+      </section>
+      <section>
+        <h2>Глобальные клавиши</h2>
+        <p>
+          Одна клавиша означает Ctrl + Alt + клавиша. Можно указать сочетание
+          целиком, например ctrl+shift+m.
+        </p>
+        {fields(s.keys, Object.keys(s.keys), "keys")}
+      </section>
+      <button onClick={() => api("session")}>Начать новую трансляцию</button>
+    </>
+  );
+}
+function Card({ data, preview = false }: any) {
+  let w = data.widget,
+    x = data.track,
+    mini = w.mode == "Минимальный",
+    ext = w.mode == "Расширенный";
+  const [visible, set] = useState(true);
+  useEffect(() => {
+    set(true);
+    let id = setTimeout(() => set(false), 9000);
+    return () => clearTimeout(id);
+  }, [x?.id, w.mode]);
+  if (
+    !x?.id ||
+    data.hidden ||
+    w.mode == "Выключен" ||
+    (w.mode == "Уведомление" && !visible)
+  )
+    return null;
+  return (
+    <div
+      key={x.id}
+      className="card"
+      style={{
+        width: w.width,
+        height: w.height || "auto",
+        transform: "scale(" + w.scale / 100 + ")",
+        opacity: w.opacity / 100,
+        background:
+          w.bg +
+          Math.min(255, Math.max(0, Math.round(w.alpha * 2.55)))
+            .toString(16)
+            .padStart(2, "0"),
+        borderRadius: w.radius,
+        padding: w.pad,
+        boxShadow: w.shadow ? "0 8px 26px #0005" : "none",
+        border: w.border ? "1px solid #fff6" : "none",
+        backdropFilter: "blur(" + w.blur + "px)",
+        fontFamily: w.font == "Inter" ? "Inter Variable" : w.font,
+        fontSize: w.size,
+        fontWeight: w.weight,
+        color: w.color,
+        animationName:
+          (
+            {
+              Слева: "west",
+              Справа: "east",
+              Сверху: "north",
+              Снизу: "south",
+            } as any
+          )[w.animation] || "fade",
+        animationDuration: w.duration + "ms",
+      }}
+    >
+      {w.mode == "С клипом" && x.video && <Player clip x={x} />}
+      <div
+        className="row"
+        style={{ flexDirection: w.vertical ? "column" : "row" }}
+      >
+        {!mini && w.cover && cover(x)}
+        <div className="grow">
+          {w.title && (
+            <b
+              style={{
+                fontWeight: w.weight,
+                animation: w.scroll
+                  ? "scroll " + w.speed + "s linear infinite"
+                  : "",
+              }}
+            >
+              {x.title}
+            </b>
+          )}
+          {w.artist && <div>{x.channel}</div>}
+          <div style={{ color: w.userColor, fontSize: ".8em" }}>
+            {w.avatar && x.avatar && <img src={x.avatar} />} {w.user && x.user}{" "}
+            {w.cost && x.cost + " б."}
+          </div>
+          {!mini && w.progress && (
+            <progress value={data.pos} max={x.seconds || 1} />
+          )}
+          {ext && (
+            <div style={{ color: w.timeColor, fontSize: ".75em" }}>
+              {w.clock && time(data.pos)}{" "}
+              {w.left && "−" + time(x.seconds - data.pos)} {w.next && data.next}{" "}
+              {w.count && " · " + data.count}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+function Editor() {
+  let [bg, set] = useState("#24242d"),
+    [test, run] = useState(0);
+  return (
+    <>
+      <section>
+        <div className="row wrap">
+          <button
+            className="primary"
+            onClick={() => copy(location.origin + "/widget")}
+          >
+            <Copy />
+            Ссылка OBS
+          </button>
+          <button onClick={() => set("#eee")}>Светлый</button>
+          <button onClick={() => set("#24242d")}>Тёмный</button>
+          <input
+            type="file"
+            accept="image/*"
+            onChange={(e) =>
+              e.target.files?.[0] &&
+              set(
+                "url(" +
+                  URL.createObjectURL(e.target.files[0]) +
+                  ") center/cover",
+              )
+            }
+          />
+          <button onClick={() => run(test + 1)}>Тест</button>
+        </div>
+        <div className="preview" style={{ background: bg }}>
+          <Card
+            key={test}
+            preview
+            data={{
+              widget: s.widget,
+              track: t || {
+                id: "sample",
+                title: "Тестовая композиция",
+                channel: "CAMCA Music",
+                user: "Зритель",
+                seconds: 240,
+                cost: 500,
+              },
+              pos: t ? s.pos : 72,
+              next: q[1]?.title,
+              count: q.length,
+            }}
+          />
+        </div>
+        <div className="row wrap">
+          <button
+            onClick={() => {
+              let name = prompt("Имя пресета");
+              if (name) api("preset", { name });
+            }}
+          >
+            Сохранить пресет
+          </button>
+          {Object.keys(s.presets).map((name) => (
+            <button
+              key={name}
+              onClick={() => api("widgetStyle", { data: s.presets[name] })}
+            >
+              {name}
+            </button>
+          ))}
+          <button onClick={() => api("reset")}>Сброс</button>
+          <button
+            onClick={() => download("widget.json", JSON.stringify(s.widget))}
+          >
+            Экспорт JSON
+          </button>
+          <input
+            type="file"
+            accept=".json"
+            onChange={async (e) => {
+              try {
+                api("widgetStyle", {
+                  data: JSON.parse(await e.target.files![0].text()),
+                });
+              } catch {
+                notify("Ошибка JSON");
+              }
+            }}
+          />
+        </div>
+      </section>
+      <section>
+        {fields(s.widget, Object.keys(s.widget), "widgetStyle")}
+      </section>
+    </>
+  );
+}
+function Library({ page }: any) {
+  let [filter, set] = useState(""),
+    [status, choose] = useState(""),
+    [sort, order] = useState("Дата"),
+    [period, range] = useState("Все"),
+    [from, start] = useState(""),
+    [to, end] = useState("");
+  let fav = page == "favorites",
+    stats = page == "statistics",
+    all = fav ? s.favorites : s.history;
+  let items = all.filter((x: any) => {
+    let date = new Date(x.at * 1000).toLocaleDateString("sv-SE");
+    return (
+      (!stats || x.rid) &&
+      (!status || x.status == status) &&
+      [x.user, x.title, x.query]
+        .join(" ")
+        .toLowerCase()
+        .includes(filter.toLowerCase()) &&
+      (!from || date >= from) &&
+      (!to || date <= to) &&
+      (period == "Все" ||
+        (period == "Эфир" && x.session == s.session) ||
+        (period == "Сегодня" &&
+          date == new Date().toLocaleDateString("sv-SE")) ||
+        x.at > Date.now() / 1000 - Number(period) * 86400)
+    );
+  });
+  items.sort((a: any, b: any) =>
+    sort == "Дата"
+      ? b.at - a.at
+      : sort == "Название"
+        ? String(a.title).localeCompare(b.title)
+        : b.seconds - a.seconds,
+  );
+  function csv() {
+    download(
+      "history.csv",
+      "\ufeffТрек;Зритель;Время;Баллы;Статус;Расчёт\r\n" +
+        items
+          .map((x: any) =>
+            [
+              x.title || x.query,
+              x.user,
+              stamp(x.at),
+              x.cost,
+              x.status,
+              s.billing[x.rid]?.state || "",
+            ]
+              .map(
+                (v) =>
+                  '"' +
+                  String(v)
+                    .replace(/^[=+\-@]/, "'$&")
+                    .replaceAll('"', '""') +
+                  '"',
+              )
+              .join(";"),
+          )
+          .join("\r\n"),
+    );
+  }
+  const sum = (k: string, arr = items) =>
+    arr.reduce((a: number, b: any) => a + (b[k] || 0), 0);
+  const played = items.filter((x: any) => x.status == "Воспроизведён"),
+    started = items.filter((x: any) => x.started);
+  return (
+    <section>
+      <div className="row wrap">
+        <input
+          placeholder="Трек или зритель"
+          onChange={(e) => set(e.target.value)}
+        />
+        <select onChange={(e) => order(e.target.value)}>
+          <option>Дата</option>
+          <option>Название</option>
+          <option>Длительность</option>
+        </select>
+        {!fav && (
+          <>
+            <select onChange={(e) => choose(e.target.value)}>
+              <option value="">Все статусы</option>
+              {Array.from(new Set<string>(all.map((x: any) => x.status))).map(
+                (v) => (
+                  <option key={v}>{v}</option>
+                ),
+              )}
+            </select>
+            <select onChange={(e) => range(e.target.value)}>
+              <option>Все</option>
+              <option>Эфир</option>
+              <option>Сегодня</option>
+              <option value="7">7 дней</option>
+              <option value="30">30 дней</option>
+            </select>
+            <input type="date" onChange={(e) => start(e.target.value)} />
+            <input type="date" onChange={(e) => end(e.target.value)} />
+            <button onClick={csv}>CSV</button>
+          </>
+        )}
+        {fav && (
+          <>
+            <button onClick={() => api("batch")}>Добавить все</button>
+            <button onClick={() => api("batch", { random: true })}>
+              Перемешать и добавить
+            </button>
+          </>
+        )}
+      </div>
+      {stats ? (
+        <>
+          <div className="metrics">
+            {Object.entries({
+              Заказы: items.length,
+              Зрители: new Set(items.map((x: any) => x.userId)).size,
+              Проиграно: played.length,
+              Прослушано: time(sum("seconds", played)),
+              Потрачено: sum(
+                "cost",
+                items.filter(
+                  (x: any) => s.billing[x.rid]?.state == "FULFILLED",
+                ),
+              ),
+              Возвращено: sum(
+                "cost",
+                items.filter((x: any) => s.billing[x.rid]?.state == "CANCELED"),
+              ),
+              Отклонено: items.filter((x: any) => x.status == "Отклонён")
+                .length,
+              "Средний трек": time(sum("seconds") / (items.length || 1)),
+              Ожидание: time(
+                (sum("started", started) - sum("at", started)) /
+                  (started.length || 1),
+              ),
+              "По ссылке": items.filter((x: any) => /youtu.*\//.test(x.query))
+                .length,
+              "По названию": items.filter(
+                (x: any) => !/youtu.*\//.test(x.query),
+              ).length,
+            }).map(([k, v]) => (
+              <article key={k}>
+                <small>{k}</small>
+                <h2>{v}</h2>
+              </article>
+            ))}
+          </div>
+          {["Зрители", "Треки", "Каналы", "Повторы", "Пропуски"].map(
+            (title, i) => {
+              let counts = new Map<string, number>();
+              items.forEach((x: any) => {
+                let v = x[["user", "title", "channel", "title", "title"][i]];
+                if (v && (i != 4 || x.status == "Пропущен"))
+                  counts.set(v, (counts.get(v) || 0) + 1);
+              });
+              return (
+                <div key={title}>
+                  <h2>{title}</h2>
+                  {[...counts]
+                    .sort((a, b) => b[1] - a[1])
+                    .filter((x) => i != 3 || x[1] > 1)
+                    .slice(0, 8)
+                    .map(([v, n]) => (
+                      <div className="row" key={v}>
+                        <span className="grow">{v}</span>
+                        <progress
+                          max={Math.max(...counts.values())}
+                          value={n}
+                        />
+                        {n}
+                      </div>
+                    ))}
+                </div>
+              );
+            },
+          )}
+        </>
+      ) : (
+        items.map((x: any, i: number) => row(x, i, page))
+      )}
+      {!items.length && <div className="empty">Пока нет записей</div>}
+    </section>
+  );
+}
+function Lists() {
+  return (
+    <>
+      <button
+        className="primary"
+        onClick={() => {
+          let name = prompt("Название");
+          if (name) api("list", { name });
+        }}
+      >
+        Создать плейлист
+      </button>
+      {Object.entries(s.lists).map(([name, arr]: any) => (
+        <section key={name}>
+          <div className="row wrap">
+            <h2 className="grow">{name}</h2>
+            <button onClick={() => api("batch", { name })}>В очередь</button>
+            <button onClick={() => cfg({ background: name })}>Для фона</button>
+            {button(
+              "Удалить",
+              Trash2,
+              () =>
+                confirm("Удалить подборку?") &&
+                api("list", { name, delete: true }),
+            )}
+          </div>
+          {arr.map((x: any, i: number) => row(x, i, "list", name))}
+        </section>
+      ))}
+    </>
+  );
+}
+function Moderation() {
+  return (
+    <section>
+      <form
+        className="row wrap"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const data = Object.fromEntries(new FormData(e.currentTarget));
+          api("block", { ...data, minutes: Number(data.minutes) });
+        }}
+      >
+        <select name="kind">
+          {["Зритель", "Видео", "Канал", "Слово", "Фраза", "Исполнитель"].map(
+            (v) => (
+              <option key={v}>{v}</option>
+            ),
+          )}
+        </select>
+        <input required name="value" placeholder="Ник, ID или текст" />
+        <input name="reason" placeholder="Причина" />
+        <select name="minutes">
+          {[0, 10, 30, 60, 1440, -1].map((n, i) => (
+            <option key={n} value={n}>
+              {
+                [
+                  "Навсегда",
+                  "10 мин",
+                  "30 мин",
+                  "Час",
+                  "Сутки",
+                  "До конца эфира",
+                ][i]
+              }
+            </option>
+          ))}
+        </select>
+        <button className="primary">Заблокировать</button>
+      </form>
+      {s.blocks.map((b: any) => (
+        <article className="row" key={b.id}>
+          <div className="grow">
+            {b.kind} · {b.value}
+            <small>
+              {b.reason} · {stamp(b.at)} —{" "}
+              {b.session
+                ? "До конца эфира"
+                : b.until
+                  ? stamp(b.until)
+                  : "Навсегда"}
+            </small>
+          </div>
+          <button onClick={() => api("unblock", { id: b.id })}>Снять</button>
+        </article>
+      ))}
+    </section>
+  );
+}
+
+const nav: any[] = [
+  ["", "Главная", House],
+  ["history", "История", History],
+  ["favorites", "Избранное", Heart],
+  ["playlists", "Плейлисты", ListMusic],
+  ["moderation", "Модерация", Shield],
+  ["obs", "Виджет OBS", Monitor],
+  ["statistics", "Статистика", ChartColumn],
+  ["settings", "Настройки", Settings],
+];
+function App() {
+  const [page, set] = useState(location.pathname.slice(1)),
+    [collapsed, fold] = useState(false),
+    [toast, msg] = useState(""),
+    [offline, off] = useState(true);
+  const [, render] = useState({});
+  send = render;
+  const timer = useRef<any>(null);
+  notify = (v: string) => {
+    msg(v);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => msg(""), 5000);
+  };
+  useEffect(() => {
+    if (!publicView && !sessionStorage.keyToken) return;
+    function connect() {
+      let ws = new WebSocket(
+        "ws://" +
+          location.host +
+          "/ws" +
+          (publicView ? "?widget=1" : compact ? "?compact=1" : ""),
+      );
+      ws.onopen = () => {
+        if (!publicView) ws.send(sessionStorage.keyToken);
+      };
+      ws.onmessage = (e) => {
+        s = { ...s, ...JSON.parse(e.data) };
+        c = s.cfg || {};
+        q = s.queue || [];
+        t = q[0];
+        off(false);
+        render({});
+      };
+      ws.onclose = () => {
+        off(true);
+        setTimeout(connect, 1600);
+      };
+    }
+    connect();
+    window.onpopstate = () => set(location.pathname.slice(1));
+  }, []);
+  function go(v: string) {
+    history.pushState(null, "", "/" + v);
+    set(v);
+    window.scrollTo(0, 0);
+  }
+  if (publicView) return offline ? null : <Card data={s} />;
+  if (offline)
+    return (
+      <div className="empty">
+        <AudioLines />
+        <h2>CAMCA Music</h2>
+        {sessionStorage.keyToken
+          ? "Подключение…"
+          : "Откройте панель через значок CAMCA Music в трее"}
+      </div>
+    );
+  let home = !page || compact;
+  return (
+    <div
+      className={(collapsed ? "fold " : "") + (compact ? "compact" : "")}
+      style={{ "--accent": c.accent } as any}
+    >
+      {!compact && (
+        <aside>
+          <div className="brand">
+            <AudioLines size={32} />
+            <span>
+              CAMCA <strong>Music</strong>
+            </span>
+          </div>
+          {nav.map(([key, title, I]) => (
+            <button
+              key={key}
+              title={title}
+              className={page == key ? "active" : ""}
+              onClick={() => go(key)}
+            >
+              <I size={19} />
+              <span>{title}</span>
+            </button>
+          ))}
+          <div className="grow" />
+          <button
+            onClick={() =>
+              window.open(
+                "/compact#" + sessionStorage.keyToken,
+                "_blank",
+                "width=480,height=820",
+              )
+            }
+          >
+            <Maximize2 size={18} />
+            <span>Компактный режим</span>
+          </button>
+          <button onClick={() => fold(!collapsed)}>
+            <PanelLeft size={18} />
+            <span>Свернуть меню</span>
+          </button>
+        </aside>
+      )}
+      <main>
+        <header className="row wrap">
+          {!compact && (
+            <>
+              {[
+                ["Twitch", s.status.twitch],
+                ["YouTube", s.status.youtube],
+                ["OBS", s.obs ? "on" : "off"],
+              ].map(([name, state]) => (
+                <small key={name}>
+                  <i className={state} />
+                  {name}
+                </small>
+              ))}
+              <small>
+                {q.slice(1).length} тр. ·{" "}
+                {time(q.slice(1).reduce((a, b) => a + b.seconds, 0))}
+              </small>
+            </>
+          )}
+          <div className="grow" />
+          <button
+            className={c.accepting ? "active" : ""}
+            onClick={() => cfg({ accepting: !c.accepting })}
+          >
+            <Radio size={16} />{" "}
+            {s.full
+              ? "Очередь заполнена"
+              : c.accepting
+                ? "Приём включён"
+                : "Заказы выключены"}
+          </button>
+          {!compact && (
+            <>
+              {button("Настройки", Settings, () => go("settings"))}
+              {s.account.id ? (
+                <div className="row">
+                  <img src={s.account.avatar} />
+                  {s.account.name}
+                </div>
+              ) : (
+                <button onClick={() => go("settings")}>
+                  Подключить Twitch
+                </button>
+              )}
+            </>
+          )}
+        </header>
+        {s.status.error && <p>{s.status.error}</p>}
+        {s.panic && (
+          <button className="danger" onClick={() => api("resume")}>
+            Экстренная остановка · Возобновить
+          </button>
+        )}
+        {!compact && <h1>{nav.find((v) => v[0] == page)?.[1]}</h1>}
+        <div className={home ? "grid" : "secondary"}>
+          <div className="mainplayer">
+            <section className="playing">
+              {t && s.master ? (
+                <Player x={t} />
+              ) : (
+                home &&
+                !compact && (
+                  <div className="art">
+                    <div className="disc">
+                      <AudioLines size={46} />
+                    </div>
+                  </div>
+                )
+              )}
+              {home && (
+                <>
+                  <div className="row">
+                    <div className="grow">
+                      <small className="eyebrow">
+                        {t ? "СЕЙЧАС ИГРАЕТ" : "ПЛЕЕР"}
+                      </small>
+                      <h2>{t?.title || "Выберите первый трек"}</h2>
+                      {t ? (
+                        <>
+                          <small>
+                            {t.channel} · {t.views.toLocaleString("ru")}{" "}
+                            просмотров
+                          </small>
+                          <p>
+                            {t.avatar && <img src={t.avatar} />} {t.user} ·{" "}
+                            {stamp(t.at)} · {t.cost} б.
+                          </p>
+                          <small>
+                            {t.query} · {time(s.pos)} / {time(t.seconds)} ·
+                            осталось {time(t.seconds - s.pos)}
+                          </small>
+                        </>
+                      ) : (
+                        <p>Вставьте ссылку, найдите трек или выберите файл</p>
+                      )}
+                    </div>
+                    {t && toggleFav(t)}
+                  </div>
+                  {t && (
+                    <div className="row wrap">
+                      <a href={url(t)} target="_blank">
+                        Оригинал ↗
+                      </a>
+                      <button onClick={() => api("refund", { id: t.id })}>
+                        Пропустить с возвратом
+                      </button>
+                      {button("Блокировать", Ban, () => block(t, "Видео"))}
+                    </div>
+                  )}
+                  {!compact && <Add />}
+                </>
+              )}
+            </section>
+          </div>
+          {home ? (
+            <Queue />
+          ) : (
+            <div key={page}>
+              {page == "settings" ? (
+                <SettingsPage />
+              ) : page == "obs" ? (
+                <Editor />
+              ) : page == "moderation" ? (
+                <Moderation />
+              ) : page == "playlists" ? (
+                <Lists />
+              ) : (
+                <Library page={page} />
+              )}
+            </div>
+          )}
+        </div>
+      </main>
+      {controls()}
+      {s.prompt && s.prompt == t?.id && (
+        <div className="modal">
+          <section>
+            <h2>Пропустить трек?</h2>
+            {[
+              ["refund", "Вернуть баллы"],
+              ["skip", "Без возврата"],
+              ["cancel", "Отмена"],
+            ].map(([a, label]) => (
+              <button key={a} onClick={() => api(a, { id: t.id })}>
+                {label}
+              </button>
+            ))}
+          </section>
+        </div>
+      )}
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}
+if (!publicView) document.body.className = "dashboard";
+createRoot(document.getElementById("root")!).render(<App />);
