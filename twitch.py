@@ -142,7 +142,15 @@ class Services:
             if path == "videos":
                 self.api_errors = 0
             return r.json()
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            if (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code < 500
+            ):
+                self.status["youtube"] = "limited"
+                raise ValueError(
+                    f"YouTube API {exc.response.status_code}: проверьте ключ и квоту"
+                ) from None
             self.api_errors = getattr(self, "api_errors", 0) + 1
             if self.api_errors >= 3:
                 self.failures = 2

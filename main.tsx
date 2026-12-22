@@ -170,20 +170,21 @@ function Player({ x, clip = false }: any) {
     let last = 0,
       changed = Date.now(),
       failed = false;
-    const fail = () => {
+    const fail = (code = 0) => {
       if (!alive || clip || failed || s.status.outage) return;
       failed = true;
-      notify("Ошибка воспроизведения · " + x.title);
-      event("failed");
+      api("failed", { id, video: x.video, code }).then((r) => {
+        if (r?.message) notify(r.message);
+      });
     };
     function event(a: string) {
-      if (!alive || clip) return;
+      if (!alive || clip || failed) return;
       if (a == "ended" && repeat) {
         seek(0);
         play();
         return;
       }
-      api(a, { id });
+      api(a, { id, video: x.video });
     }
     function seek(n: number) {
       if (local) p.current.currentTime = n;
@@ -223,7 +224,7 @@ function Player({ x, clip = false }: any) {
       v.src = url(x);
       v.onloadedmetadata = () => start(v);
       v.onended = () => event("ended");
-      v.onerror = () => event("failed");
+      v.onerror = () => fail();
       v.onpause = () => {
         if (!v.ended && !s.paused) event("pause");
       };
@@ -241,7 +242,7 @@ function Player({ x, clip = false }: any) {
             playerVars: { playsinline: 1, origin: location.origin },
             events: {
               onReady: (e: any) => start(e.target),
-              onError: fail,
+              onError: (e: any) => fail(Number(e.data) || 0),
               onAutoplayBlocked: () => {
                 event("pause");
                 notify("Нажмите ▶ в плеере");
@@ -255,8 +256,9 @@ function Player({ x, clip = false }: any) {
             },
           });
         })
-        .catch(fail);
+        .catch(() => fail());
     const timer = setInterval(() => {
+      if (failed) return;
       if (s.paused) changed = Date.now();
       if (!ready) {
         if (Date.now() - changed > 45000) fail();
@@ -272,7 +274,7 @@ function Player({ x, clip = false }: any) {
         volume();
         if (Math.abs(now - s.pos) > 2) seek(s.pos);
       } else if (!s.paused && Number.isFinite(now))
-        api("tick", { id, value: now });
+        api("tick", { id, video: x.video, value: now });
     }, 1000);
     return () => {
       alive = false;
@@ -282,7 +284,7 @@ function Player({ x, clip = false }: any) {
       p.current = null;
       host.replaceChildren();
     };
-  }, [x.id]);
+  }, [x.id, x.video]);
   useEffect(() => {
     if (clip && p.current) {
       let v = p.current;
@@ -448,7 +450,18 @@ function row(x: any, i: number, mode: string, list = "") {
           )}
           {mode == "history" && (
             <small>
-              {x.status} {x.reason} ·{" "}
+              {x.status} {x.reason}{" "}
+              {x.errors?.length > 1 && (
+                <span>
+                  {x.errors.map((e: any) => (
+                    <span key={e.video}>
+                      <br />
+                      {e.video} · {e.reason}
+                    </span>
+                  ))}
+                </span>
+              )}{" "}
+              ·{" "}
               {bill?.state == "CANCELED"
                 ? "Баллы возвращены"
                 : bill?.state == "FULFILLED"
@@ -687,6 +700,7 @@ const labels: any = {
   premiere: "Премьеры",
   adult: "18+",
   embed: "Разрешить запрет встраивания",
+  alternatives: "Автоматически искать другие версии при ошибках 101 и 150",
   review: "Проверять",
   refund: "Автовозврат",
   skip: "При пропуске",
@@ -885,7 +899,7 @@ function SettingsPage() {
         ],
         [
           "Правила заказов",
-          "search shorts live premiere adult embed review refund skip region",
+          "search shorts live premiere adult embed alternatives review refund skip region",
         ],
         ["Приложение", "accent background interrupt"],
         [
@@ -1636,6 +1650,13 @@ function App() {
                             {stamp(t.at)} · {t.cost} б.
                           </p>
                           <small>
+                            {t.reason && (
+                              <span role="status">
+                                {t.reason}
+                                {s.finding && " · Ищем другую версию…"}
+                                <br />
+                              </span>
+                            )}
                             {t.query} · {time(s.pos)} / {time(t.seconds)} ·
                             осталось {time(t.seconds - s.pos)}
                           </small>

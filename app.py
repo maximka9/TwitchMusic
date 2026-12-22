@@ -8,6 +8,10 @@ import uvicorn
 import time
 import random
 from music import (
+    PLAYER_ERRORS,
+    VIDEO_ERRORS,
+    candidates,
+    take_alternative,
     uid,
     initial,
     defaults,
@@ -456,6 +460,7 @@ def snapshot(public):
         )
     return {k: v for k, v in s.items() if k not in ("cache", "recent")} | dict(
         status=api.status,
+        finding=t.get("id") in searching,
         obs=bool(watchers),
         full=full(s),
         prompt=prompt,
@@ -535,6 +540,60 @@ def update(obj, data):
     obj.update(data)
 
 
+searching = set()
+
+
+async def playback_failure(t, code):
+    if t["id"] in searching:
+        return {}
+    if t.get("local"):
+        t["reason"] = "Не удалось воспроизвести локальный файл"
+        control("failed")
+        return {"message": t["reason"]}
+    reason = f"YouTube {code}: {PLAYER_ERRORS.get(code, 'Неизвестная ошибка плеера')}"
+    t["errors"] = [
+        *t.get("errors", []),
+        dict(video=t["video"], code=code, reason=reason),
+    ]
+    t["reason"] = reason
+    if code not in VIDEO_ERRORS:
+        api.failure()
+        if api.status.get("outage"):
+            return {"message": reason}
+    elif s["cfg"]["alternatives"] and (code in (101, 150) or "alternates" in t):
+        searching.add(t["id"])
+        try:
+            if "alternates" not in t:
+                save()
+                try:
+                    options = await candidates(s, t, api.youtube)
+                except Exception as exc:
+                    options = []
+                    reason += " · " + (
+                        str(exc)
+                        if isinstance(exc, ValueError)
+                        else "Ошибка поиска на YouTube"
+                    )
+                if not any(item is t for item in s["queue"]):
+                    return {}
+                t["alternates"] = options
+            info = take_alternative(s, t)
+            if info:
+                t.update(info)
+                t["reason"] = reason + f" · Замена {len(t['errors'])} из 5"
+                t.pop("resumePos", None)
+                if current() is t:
+                    s["pos"] = 0
+                save()
+                return {"message": t["reason"]}
+            t["reason"] = reason + " · Подходящих замен нет"
+        finally:
+            searching.discard(t["id"])
+    finish(s, t, "Ошибка воспроизведения", True)
+    save()
+    return {"message": t["reason"]}
+
+
 @app.post("/api")
 async def action(d: dict):
     global revision
@@ -547,6 +606,18 @@ async def action(d: dict):
     )
     x = next((v for v in items if v["id"] == d.get("id")), None)
     try:
+        if (
+            a in ("tick", "ended", "failed", "pause", "play")
+            and d.get("video")
+            and d["video"] != t.get("video")
+        ):
+            return {}
+        if a == "failed":
+            if not t or t["id"] != d.get("id"):
+                return {}
+            return await playback_failure(t, int(d.get("code", 0)))
+        if a == "ended" and t.get("id") in searching:
+            return {}
         if a == "tick":
             if t and t["id"] == d["id"] and not s["paused"]:
                 if not t.get("local") and d["value"] > s["pos"]:
@@ -565,10 +636,6 @@ async def action(d: dict):
                 s["paused"] = False
             save()
             return {}
-        if a == "failed" and t and t["id"] == d.get("id") and not t.get("local"):
-            api.failure()
-            if api.status.get("outage"):
-                return {}
         if a == "shutdown":
             loop.call_later(0.15, life.stop)
             return {}

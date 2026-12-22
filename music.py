@@ -23,6 +23,7 @@ defaults = dict(
     premiere=False,
     adult=False,
     embed=False,
+    alternatives=True,
     review="Нет",
     refund=True,
     skip="Спросить",
@@ -256,6 +257,58 @@ def quota(s):
     return s["quota"]
 
 
+async def search_ids(s, q, api):
+    count = quota(s)
+    entry = s["cache"].get(q.casefold())
+    ids = (
+        entry["ids"]
+        if isinstance(entry, dict) and entry["expires"] > time.time()
+        else None
+    )
+    if ids is None:
+        if count["left"] <= 0:
+            raise ValueError("Квота поиска исчерпана")
+        count["left"] -= 1
+        data = await api("search", part="snippet", q=q, type="video", maxResults=10)
+        ids = [i["id"]["videoId"] for i in data["items"]]
+        s["cache"][q.casefold()] = dict(ids=ids, expires=time.time() + 3600)
+    return ids
+
+
+def metadata(i, short=False):
+    a, d, b = i["snippet"], i["contentDetails"], i["status"]
+    if b["privacyStatus"] == "private" or b["uploadStatus"] not in (
+        "processed",
+        "uploaded",
+    ):
+        return None
+    seconds = sum(
+        int(n) * dict(D=86400, H=3600, M=60, S=1)[k]
+        for n, k in re.findall(r"(\d+)([DHMS])", d["duration"])
+    )
+    return dict(
+        video=i["id"],
+        title=a["title"],
+        description=a["description"],
+        channel=a["channelTitle"],
+        channelId=a["channelId"],
+        published=a["publishedAt"],
+        cover=a["thumbnails"]["default"]["url"],
+        seconds=seconds,
+        views=int(i["statistics"].get("viewCount", 0)),
+        region=d.get("regionRestriction", {}),
+        adult=bool(d.get("contentRating", {}).get("ytRating")),
+        unembeddable=not b["embeddable"],
+        live=a["liveBroadcastContent"] == "live",
+        premiere=a["liveBroadcastContent"] == "upcoming",
+        short=short
+        or bool(
+            seconds <= 180
+            and re.search(r"#shorts?\b", a["title"] + " " + a["description"], re.I)
+        ),
+    )
+
+
 async def resolve(s, base, api):
     q = base["query"]
     video, short = parse(q)
@@ -264,20 +317,7 @@ async def resolve(s, base, api):
     else:
         if not s["cfg"]["search"]:
             raise ValueError("Поиск выключен")
-        count = quota(s)
-        entry = s["cache"].get(q.casefold())
-        ids = (
-            entry["ids"]
-            if isinstance(entry, dict) and entry["expires"] > time.time()
-            else None
-        )
-        if ids is None:
-            if count["left"] <= 0:
-                raise ValueError("Квота поиска исчерпана")
-            count["left"] -= 1
-            data = await api("search", part="snippet", q=q, type="video", maxResults=10)
-            ids = [i["id"]["videoId"] for i in data["items"]]
-            s["cache"][q.casefold()] = dict(ids=ids, expires=time.time() + 3600)
+        ids = await search_ids(s, q, api)
     reason = "Видео не найдено"
     found = []
     if ids:
@@ -285,40 +325,10 @@ async def resolve(s, base, api):
             "videos", part="snippet,contentDetails,status,statistics", id=",".join(ids)
         )
         for i in data["items"]:
-            a, d, b = i["snippet"], i["contentDetails"], i["status"]
-            if b["privacyStatus"] == "private" or b["uploadStatus"] not in (
-                "processed",
-                "uploaded",
-            ):
+            info = metadata(i, short)
+            if not info:
                 continue
-            seconds = sum(
-                int(n) * dict(D=86400, H=3600, M=60, S=1)[k]
-                for n, k in re.findall(r"(\d+)([DHMS])", d["duration"])
-            )
-            t = dict(
-                base,
-                video=i["id"],
-                title=a["title"],
-                description=a["description"],
-                channel=a["channelTitle"],
-                channelId=a["channelId"],
-                published=a["publishedAt"],
-                cover=a["thumbnails"]["default"]["url"],
-                seconds=seconds,
-                views=int(i["statistics"].get("viewCount", 0)),
-                region=d.get("regionRestriction", {}),
-                adult=bool(d.get("contentRating", {}).get("ytRating")),
-                unembeddable=not b["embeddable"],
-                live=a["liveBroadcastContent"] == "live",
-                premiere=a["liveBroadcastContent"] == "upcoming",
-                short=short
-                or bool(
-                    seconds <= 180
-                    and re.search(
-                        r"#shorts?\b", a["title"] + " " + a["description"], re.I
-                    )
-                ),
-            )
+            t = base | info
             try:
                 check(s, t, t["short"])
                 limits(s, t)
@@ -362,7 +372,17 @@ def replay(s, t, place="end", bg=False):
         k: v
         for k, v in t.items()
         if k
-        not in ("rid", "rewardId", "userId", "choices", "avatar", "started", "reason")
+        not in (
+            "alternates",
+            "errors",
+            "rid",
+            "rewardId",
+            "userId",
+            "choices",
+            "avatar",
+            "started",
+            "reason",
+        )
     }
     x.update(
         id=uid(), at=time.time(), user="Стример", cost=0, session=s["session"], bg=bg
@@ -380,6 +400,7 @@ def finish(s, t, status, refund=False):
     for a in ("queue", "pending"):
         if t in s[a]:
             s[a].remove(t)
+    t.pop("alternates", None)
     t.pop("choices", None)
     t["status"] = status
     s["history"].insert(0, t)
@@ -390,3 +411,100 @@ def finish(s, t, status, refund=False):
             reward=t["rewardId"],
             owner=t["owner"],
         )
+
+
+PLAYER_ERRORS = {
+    2: "Некорректный идентификатор или параметр видео",
+    5: "Ошибка HTML5-плеера",
+    100: "Видео удалено или доступ ограничен",
+    101: "Владелец запретил встраивание",
+    150: "Владелец запретил встраивание",
+    153: "Отсутствует HTTP Referer или идентификатор клиента",
+    0: "Плеер не загрузился или перестал отвечать",
+}
+VIDEO_ERRORS = {2, 100, 101, 150}
+
+
+def song_query(t):
+    title = re.sub(
+        r"(?i)\b(official|music video|video|audio|lyrics?|visualizer|hd|4k|клип|официальный)\b",
+        " ",
+        t["title"],
+    )
+    title = " ".join(re.findall(r"\w+", title)) or t["title"]
+    artist = re.sub(r"(?i)(\s*-\s*topic|vevo|official)$", "", t["channel"]).strip()
+    if (
+        artist
+        and artist.casefold() not in title.casefold()
+        and not re.search(r"\s[-–—]\s", t["title"])
+    ):
+        title = artist + " " + title
+    return title
+
+
+def matches_artist(t, info):
+    parts = re.split(r"\s[-–—]\s", t["title"], maxsplit=1)
+    if len(parts) < 2:
+        return True
+    artist, song = parts
+    words = lambda value: set(re.findall(r"\w+", value.casefold()))
+    return bool(words(artist) & words(info["title"] + " " + info["channel"])) and bool(
+        words(song) & words(info["title"])
+    )
+
+
+async def candidates(s, t, api):
+    query = song_query(t)
+    excluded = {e["video"] for e in t["errors"]}
+    ids = [
+        v for v in dict.fromkeys(await search_ids(s, query, api)) if v not in excluded
+    ]
+    if not ids:
+        return []
+    response = await api(
+        "videos", part="snippet,contentDetails,status,statistics", id=",".join(ids)
+    )
+    ranked = []
+    tolerance = max(12, min(45, t["seconds"] * 0.15))
+    for raw in response["items"]:
+        if raw["id"] not in ids:
+            continue
+        info = metadata(raw)
+        if not info or info["unembeddable"] or info["live"] or info["premiere"]:
+            continue
+        delta = abs(info["seconds"] - t["seconds"])
+        relevance = score(query, info)
+        if delta > tolerance or relevance < 0.7 or not matches_artist(t, info):
+            continue
+        ranked.append((relevance - 0.2 * delta / tolerance, info))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [info for _, info in ranked]
+
+
+def take_alternative(s, t):
+    checked = {e["video"] for e in t["errors"]}
+    if len(checked) >= 6:
+        return None
+    while t["alternates"]:
+        info = t["alternates"].pop(0)
+        if info["video"] in checked:
+            continue
+        candidate = t | info
+        try:
+            check(s, candidate, info["short"])
+        except ValueError:
+            continue
+        others = [x for x in s["queue"] + s["pending"] if x is not t]
+        if any(x["video"] == info["video"] for x in others):
+            continue
+        if s["cfg"]["repeat"] and any(
+            x.get("video") == info["video"]
+            and time.time() - x["at"] < 60 * s["cfg"]["repeat"]
+            for x in s["history"]
+        ):
+            continue
+        cap = s["cfg"]["minutes"] * 60
+        if cap and sum(x["seconds"] for x in others) + info["seconds"] > cap:
+            continue
+        return info
+    return None
