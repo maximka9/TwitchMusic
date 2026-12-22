@@ -458,40 +458,6 @@ input[type="color"] {
 .compact .playing {
   padding: 12px;
 }
-.player-window {
-  max-width: 860px;
-  margin: 0 auto;
-  padding: 12px;
-}
-.player-window-media {
-  min-width: 200px;
-  min-height: 200px;
-  aspect-ratio: 16 / 9;
-  background: #101014;
-}
-.player-window-media > div,
-.player-window-media iframe,
-.player-window-media > video {
-  width: 100%;
-  height: 100%;
-  border: 0;
-}
-.player-window footer {
-  position: static;
-  min-height: 0;
-  height: auto;
-  margin: 8px 0;
-  padding: 8px;
-  flex-direction: column;
-  gap: 8px;
-}
-.player-window footer .transport,
-.player-window footer .sound {
-  width: 100%;
-}
-.player-window footer .now {
-  display: none;
-}
 @keyframes fade {
   from {
     opacity: 0;
