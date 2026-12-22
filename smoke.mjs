@@ -1,4 +1,4 @@
-﻿import { chromium } from "playwright-core";
+import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
@@ -9,7 +9,7 @@ const server = spawn(
   ".venv/Scripts/python.exe",
   [
     "-c",
-    "import app,uvicorn;print(app.admin,flush=True);uvicorn.run(app.app,host='127.0.0.1',port=8765,access_log=False)",
+    "import app,uvicorn;app.ORIGIN='http://127.0.0.1:18765';print(app.admin,flush=True);uvicorn.run(app.app,host='127.0.0.1',port=18765,access_log=False)",
   ],
   {
     env: { ...process.env, CAMCA_HOME: home },
@@ -23,7 +23,7 @@ try {
   );
   for (let i = 0; i < 80; i++) {
     try {
-      await fetch("http://127.0.0.1:8765/");
+      await fetch("http://127.0.0.1:18765/");
       break;
     } catch {
       await new Promise((r) => setTimeout(r, 150));
@@ -36,7 +36,7 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.setDefaultTimeout(6000);
-  await page.goto("http://127.0.0.1:8765/#" + key);
+  await page.goto("http://127.0.0.1:18765/#" + key);
   await page.waitForSelector(".playing");
   await page.waitForTimeout(500);
   await page.screenshot({ path: "build/home.png" });
@@ -85,7 +85,7 @@ try {
     .setInputFiles({ name: "test.wav", mimeType: "audio/wav", buffer: wav });
   await page.waitForSelector("video");
   const widget = await browser.newPage();
-  await widget.goto("http://127.0.0.1:8765/widget");
+  await widget.goto("http://127.0.0.1:18765/widget");
   await widget.getByText("test.wav").waitFor({ timeout: 5000 });
   await page.locator(".playing [title='Избранное']").click();
   await page.locator(".playing [title='Избранное'].active").waitFor();

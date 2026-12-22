@@ -155,3 +155,83 @@ def test_refund():
     )
     asyncio.run(server.settle("r", b))
     assert b["state"] == "CANCELED" and server.helix.await_args.args[1] == "PATCH"
+
+
+@pytest.mark.parametrize(
+    "review,repeat,group",
+    [("Нет", 60, "queue"), ("Все", 60, "pending"), ("Нет", 0, "queue")],
+)
+def test_redelivery(review, repeat, group):
+    api = service()
+    api.s["cfg"].update(accepting=True, review=review, repeat=repeat, delay=0)
+    event = dict(
+        id="same",
+        reward=dict(id="w", cost=500),
+        user_name="u",
+        user_id="9",
+        user_input=LINK,
+        redeemed_at="2026-01-01T10:00:00Z",
+    )
+    for _ in range(2):
+        asyncio.run(api.receive(event))
+    assert len(api.s[group]) == 1 and not api.s["billing"]
+    assert api.youtube.await_count == 1
+
+
+def test_approval_and_remaining():
+    from music import limits
+
+    s = initial()
+    s["cfg"].update(accepting=True, minutes=4)
+    track = asyncio.run(resolve(s, base(), AsyncMock(return_value=result())))
+    s["queue"].clear()
+    s["cfg"]["accepting"] = False
+    limits(s, track, approval=True)
+    with pytest.raises(ValueError):
+        limits(s, track)
+    replay(s, track)
+    s["pos"] = 160
+    replay(s, track)
+    with pytest.raises(ValueError):
+        replay(s, track)
+
+
+def test_replay_checks():
+    s = initial()
+    s["cfg"]["accepting"] = True
+    track = asyncio.run(resolve(s, base(), AsyncMock(return_value=result())))
+    s["blocks"].append(dict(kind="Видео", value=ID, until=0, reason="blocked"))
+    with pytest.raises(ValueError, match="blocked"):
+        replay(s, track)
+    s["blocks"].clear()
+    s["cfg"]["maximum"] = 60
+    with pytest.raises(ValueError):
+        replay(s, track)
+
+
+def test_player_loss():
+    server = service()
+    server.status = {}
+    server.connected = True
+    server.sync = None
+    server.s["cfg"]["accepting"] = True
+
+    async def cycle():
+        for lost, expected in [(9, False), (11, True), (None, False)]:
+            server.player_lost = time.monotonic() - lost if lost else None
+            task = asyncio.create_task(server.monitor())
+            await asyncio.sleep(0)
+            task.cancel()
+            await server.reward()
+            assert server.helix.await_args.args[2]["is_paused"] == expected
+
+    asyncio.run(cycle())
+
+
+def test_shorts_tag():
+    data = result()
+    item = data["items"][0]
+    item["snippet"]["description"] = "#Shorts"
+    item["contentDetails"]["duration"] = "PT59S"
+    with pytest.raises(ValueError, match="shorts"):
+        asyncio.run(resolve(initial(), base(), AsyncMock(return_value=data)))

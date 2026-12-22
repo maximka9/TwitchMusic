@@ -39,3 +39,5 @@ typing_extensions==4.16.0
 tzdata==2026.6
 uvicorn==0.58.0
 websockets==17.4
+socksio==1.0.0
+python-socks==3.2.2

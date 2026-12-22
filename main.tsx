@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AudioLines,
@@ -122,14 +122,36 @@ function toggleFav(x: any) {
     s.favorites.some((v: any) => v.video === x.video),
   );
 }
-let ytPromise: Promise<any>;
-function yt() {
-  return (ytPromise ??= new Promise((resolve) => {
-    window.onYouTubeIframeAPIReady = () => resolve(window.YT);
-    let el = document.createElement("script");
+let ytPromise: Promise<any> | undefined;
+function loadYT() {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    const fail = () => {
+      clearTimeout(timer);
+      el.remove();
+      reject(new Error("YouTube недоступен"));
+    };
+    const timer = setTimeout(fail, 15000);
+    el.onerror = fail;
+    window.onYouTubeIframeAPIReady = () => {
+      clearTimeout(timer);
+      resolve(window.YT);
+    };
     el.src = "https://www.youtube.com/iframe_api";
     document.head.append(el);
-  }));
+  });
+}
+function yt(): Promise<any> {
+  if (window.YT?.Player) return Promise.resolve(window.YT);
+  return (ytPromise ??= loadYT()
+    .catch(() => {
+      notify("YouTube не отвечает. Повторное подключение…");
+      return loadYT();
+    })
+    .catch((e) => {
+      ytPromise = undefined;
+      throw e;
+    }));
 }
 function Player({ x, clip = false }: any) {
   let ref = useRef<HTMLDivElement>(null),
@@ -144,6 +166,15 @@ function Player({ x, clip = false }: any) {
       host = ref.current!,
       id = x.id,
       ready = false;
+    let last = 0,
+      changed = Date.now(),
+      failed = false;
+    const fail = () => {
+      if (!alive || clip || failed || s.status.outage) return;
+      failed = true;
+      notify("Ошибка воспроизведения · " + x.title);
+      event("failed");
+    };
     function event(a: string) {
       if (!alive || clip) return;
       if (a == "ended" && repeat) {
@@ -199,32 +230,43 @@ function Player({ x, clip = false }: any) {
         if (s.paused) event("play");
       };
     } else
-      yt().then((YT) => {
-        if (!alive) return;
-        const el = document.createElement("div");
-        host.append(el);
-        new YT.Player(el, {
-          videoId: x.video,
-          playerVars: { playsinline: 1, origin: location.origin },
-          events: {
-            onReady: (e: any) => start(e.target),
-            onError: () => event("failed"),
-            onAutoplayBlocked: () => {
-              event("pause");
-              notify("Нажмите ▶ в плеере");
+      yt()
+        .then((YT) => {
+          if (!alive) return;
+          const el = document.createElement("div");
+          host.append(el);
+          new YT.Player(el, {
+            videoId: x.video,
+            playerVars: { playsinline: 1, origin: location.origin },
+            events: {
+              onReady: (e: any) => start(e.target),
+              onError: fail,
+              onAutoplayBlocked: () => {
+                event("pause");
+                notify("Нажмите ▶ в плеере");
+              },
+              onStateChange: (e: any) => {
+                if (!ready) return;
+                if (e.data === 0) event("ended");
+                if (e.data === 2 && !s.paused) event("pause");
+                if (e.data === 1 && s.paused) event("play");
+              },
             },
-            onStateChange: (e: any) => {
-              if (!ready) return;
-              if (e.data === 0) event("ended");
-              if (e.data === 2 && !s.paused) event("pause");
-              if (e.data === 1 && s.paused) event("play");
-            },
-          },
-        });
-      });
+          });
+        })
+        .catch(fail);
     const timer = setInterval(() => {
-      if (!ready) return;
+      if (s.paused) changed = Date.now();
+      if (!ready) {
+        if (Date.now() - changed > 45000) fail();
+        return;
+      }
       let now = local ? p.current.currentTime : p.current.getCurrentTime();
+      if (now !== last) {
+        last = now;
+        changed = Date.now();
+      }
+      if (!s.paused && Date.now() - changed > 30000) fail();
       if (clip) {
         volume();
         if (Math.abs(now - s.pos) > 2) seek(s.pos);
@@ -1505,6 +1547,15 @@ function App() {
             </>
           )}
         </header>
+        {s.status.offline && <p role="alert">Основной плеер отключён</p>}
+        {s.status.outage && (
+          <p role="alert">
+            YouTube недоступен. Приём приостановлен.{" "}
+            <button onClick={() => api("retryYoutube")}>
+              Повторить подключение
+            </button>
+          </p>
+        )}
         {s.status.error && <p>{s.status.error}</p>}
         {s.panic && (
           <button className="danger" onClick={() => api("resume")}>
@@ -1516,7 +1567,11 @@ function App() {
           <div className="mainplayer">
             <section className="playing">
               {t && s.master ? (
-                <Player x={t} />
+                s.status.outage && !t.local ? (
+                  <p>Плеер приостановлен</p>
+                ) : (
+                  <Player x={t} />
+                )
               ) : (
                 home &&
                 !compact && (

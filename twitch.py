@@ -11,6 +11,19 @@ REDEEM = REWARD + "/redemptions"
 EVENT = "channel.channel_points_custom_reward_redemption.add"
 
 
+from contextlib import AsyncExitStack
+from urllib.parse import urlparse
+
+
+def diagnostic(stage, exc):
+    code = (
+        exc.response.status_code
+        if isinstance(exc, httpx.HTTPStatusError)
+        else type(exc).__name__
+    )
+    return f"Twitch · {stage} · {code}"
+
+
 class Services:
     def __init__(self, s, save, control):
         self.s, self.save, self.control = s, save, control
@@ -29,6 +42,18 @@ class Services:
         self.nonce = ""
         self.cool = {}
         self.sync = None
+        self.player_lost = time.monotonic()
+        self.failures = 0
+
+    def player_changed(self, connected):
+        self.player_lost = None if connected else time.monotonic()
+
+    def failure(self):
+        self.failures += 1
+        if self.failures >= 3:
+            self.status["outage"] = True
+            self.s["paused"] = True
+            self.save()
 
     def put(self, k, v):
         if v:
@@ -114,8 +139,14 @@ class Services:
                 quota(self.s)["left"] = 0
             r.raise_for_status()
             self.status["youtube"] = "on"
+            if path == "videos":
+                self.api_errors = 0
             return r.json()
         except httpx.HTTPError:
+            self.api_errors = getattr(self, "api_errors", 0) + 1
+            if self.api_errors >= 3:
+                self.failures = 2
+                self.failure()
             self.status["youtube"] = "error"
             raise ValueError("YouTube недоступен. Проверьте ключ и квоту") from None
 
@@ -170,6 +201,8 @@ class Services:
             or not c["accepting"]
             or full(s)
             or s["panic"]
+            or self.status.get("outage", False)
+            or self.status.get("offline", False)
             or not self.connected,
         )
         if self.sync != body:
@@ -200,6 +233,7 @@ class Services:
             e["reward"]["id"] != s["rewardId"]
             or rid in s["billing"]
             or rid in s["recent"]
+            or any(x.get("rid") == rid for x in s["queue"] + s["pending"])
         ):
             return
         s["recent"].append(rid)
@@ -273,6 +307,14 @@ class Services:
             b.update(state="Ошибка", retry=time.time() + 60)
             self.save()
 
+    async def monitor(self):
+        while True:
+            self.status["offline"] = (
+                self.player_lost is not None
+                and time.monotonic() - self.player_lost >= 10
+            )
+            await asyncio.sleep(0.25)
+
     async def maintain(self):
         while True:
             if self.s["account"]:
@@ -280,10 +322,10 @@ class Services:
                     await self.reward()
                     if self.connected:
                         self.status.update(twitch="on", error="")
-                except Exception:
+                except Exception as exc:
                     self.status.update(
                         twitch="error",
-                        error="Проверьте доступ Twitch, параметры и название награды",
+                        error=diagnostic("награда", exc),
                     )
                 for rid, b in list(self.s["billing"].items()):
                     if (
@@ -328,9 +370,12 @@ class Services:
                 continue
             self.status["twitch"] = "limited"
             try:
-                async with websockets.connect(
-                    "wss://eventsub.wss.twitch.tv/ws", ping_interval=None
-                ) as ws:
+                async with AsyncExitStack() as stack:
+                    ws = await stack.enter_async_context(
+                        websockets.connect(
+                            "wss://eventsub.wss.twitch.tv/ws", ping_interval=None
+                        )
+                    )
                     session = json.loads(await asyncio.wait_for(ws.recv(), 12))[
                         "payload"
                     ]["session"]
@@ -369,10 +414,27 @@ class Services:
                                 await self.receive(e)
                             else:
                                 await self.command(e)
+                        elif kind == "session_reconnect":
+                            url = msg["payload"]["session"]["reconnect_url"]
+                            parsed = urlparse(url)
+                            if parsed.scheme != "wss" or not (
+                                parsed.hostname or ""
+                            ).endswith(".twitch.tv"):
+                                raise ValueError("Invalid reconnect URL")
+                            new = await stack.enter_async_context(
+                                websockets.connect(url, ping_interval=None)
+                            )
+                            welcome = json.loads(await asyncio.wait_for(new.recv(), 12))
+                            if welcome["metadata"]["message_type"] != "session_welcome":
+                                raise ValueError("Invalid welcome")
+                            session = welcome["payload"]["session"]
+                            old, ws = ws, new
+                            await old.close()
+                            await self.recover()
                         elif kind != "session_keepalive":
                             break
-            except Exception:
-                self.status["twitch"] = "error"
+            except Exception as exc:
+                self.status.update(twitch="error", error=diagnostic("EventSub", exc))
             finally:
                 self.connected = False
             await asyncio.sleep(3)

@@ -181,7 +181,7 @@ def check(s, t, short=False):
         ("minimum", "Слишком короткий трек", t["seconds"] < c["minimum"]),
         ("maximum", "Слишком длинный трек", t["seconds"] > c["maximum"]),
     ]:
-        if c[k] and bad:
+        if not t.get("local") and c[k] and bad:
             raise ValueError(f"{n} (порог {c[k]})")
     for b in s["blocks"]:
         if b["until"] and b["until"] < time.time():
@@ -196,7 +196,8 @@ def check(s, t, short=False):
         if (
             v in [x.casefold() for x in match[k]]
             if k in match
-            else v in (t["title"] + " " + t["channel"] + " " + t["query"]).casefold()
+            else v
+            in (t["title"] + " " + t["channel"] + " " + t.get("query", "")).casefold()
         ):
             raise ValueError("Блокировка: " + b["reason"])
 
@@ -206,18 +207,24 @@ def full(s, extra=0):
     a = s["queue"] + s["pending"]
     return bool(
         (c["size"] and len(a) >= c["size"])
-        or (c["minutes"] and sum(t["seconds"] for t in a) + extra >= c["minutes"] * 60)
+        or (
+            c["minutes"]
+            and sum(t["seconds"] for t in a)
+            - min(s["pos"], s["queue"][0]["seconds"] if s["queue"] else 0)
+            + extra
+            >= c["minutes"] * 60
+        )
     )
 
 
-def limits(s, t):
+def limits(s, t, *, approval=False):
     c = s["cfg"]
     a = s["queue"] + s["pending"]
     if full(s) or full(s, t["seconds"] - 1):
         raise ValueError("Очередь заполнена")
     if not t.get("rid"):
         return
-    if not c["accepting"]:
+    if not approval and not c["accepting"]:
         raise ValueError("Заказы выключены")
     if c["active"] and sum(x.get("userId") == t["userId"] for x in a) >= c["active"]:
         raise ValueError("Лимит заказов зрителя")
@@ -252,14 +259,19 @@ async def resolve(s, base, api):
         if not s["cfg"]["search"]:
             raise ValueError("Поиск выключен")
         count = quota(s)
-        ids = s["cache"].get(q.casefold())
+        entry = s["cache"].get(q.casefold())
+        ids = (
+            entry["ids"]
+            if isinstance(entry, dict) and entry["expires"] > time.time()
+            else None
+        )
         if ids is None:
             if count["left"] <= 0:
                 raise ValueError("Квота поиска исчерпана")
             count["left"] -= 1
             data = await api("search", part="snippet", q=q, type="video", maxResults=10)
             ids = [i["id"]["videoId"] for i in data["items"]]
-            s["cache"][q.casefold()] = ids
+            s["cache"][q.casefold()] = dict(ids=ids, expires=time.time() + 3600)
     reason = "Видео не найдено"
     found = []
     if ids:
@@ -293,10 +305,16 @@ async def resolve(s, base, api):
                 unembeddable=not b["embeddable"],
                 live=a["liveBroadcastContent"] == "live",
                 premiere=a["liveBroadcastContent"] == "upcoming",
-                short=short,
+                short=short
+                or bool(
+                    seconds <= 180
+                    and re.search(
+                        r"#shorts?\b", a["title"] + " " + a["description"], re.I
+                    )
+                ),
             )
             try:
-                check(s, t, short)
+                check(s, t, t["short"])
                 limits(s, t)
                 found.append(t)
             except ValueError as e:
@@ -325,6 +343,8 @@ def enqueue(s, t, place="end"):
     q = s["queue"]
     t["status"] = "В очереди"
     if place == "now" or not q:
+        if q:
+            q[0]["resumePos"] = s["pos"]
         s["pos"] = 0
         if not s["panic"]:
             s["paused"] = False
@@ -341,12 +361,14 @@ def replay(s, t, place="end", bg=False):
     x.update(
         id=uid(), at=time.time(), user="Стример", cost=0, session=s["session"], bg=bg
     )
+    check(s, x, x.get("short"))
+    limits(s, x)
     enqueue(s, x, place)
 
 
 def finish(s, t, status, refund=False):
     if s["queue"] and s["queue"][0] is t:
-        s["pos"] = 0
+        s["pos"] = s["queue"][1].pop("resumePos", 0) if len(s["queue"]) > 1 else 0
         if not s["cfg"]["auto"]:
             s["paused"] = True
     for a in ("queue", "pending"):

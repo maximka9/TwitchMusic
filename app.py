@@ -44,6 +44,27 @@ if row:
     s.update(json.loads(row[0]))
     with sqlite3.connect(root / "backup.db") as backup:
         db.backup(backup)
+db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,data TEXT NOT NULL)")
+db.execute(
+    "CREATE TABLE IF NOT EXISTS active_redemptions(rid TEXT PRIMARY KEY, track TEXT NOT NULL)"
+)
+stored = [
+    json.loads(r[0]) for r in db.execute("SELECT data FROM history ORDER BY rowid DESC")
+]
+stored_count = len(stored)
+s["history"].extend(stored)
+# Repair duplicate deliveries left by previous versions without charging twice.
+seen = set(s["billing"])
+for group in ("queue", "pending"):
+    cleaned = []
+    for item in s[group]:
+        rid = item.get("rid")
+        if rid and rid in seen:
+            continue
+        if rid:
+            seen.add(rid)
+        cleaned.append(item)
+    s[group] = cleaned
 s["recent"] = []
 s["cfg"] = defaults | s["cfg"]
 s["widget"] = widget | s["widget"]
@@ -56,12 +77,36 @@ prompt = None
 loop = None
 
 
+def persist():
+    global stored_count
+    with db:
+        delta = len(s["history"]) - stored_count
+        db.executemany(
+            "INSERT INTO history VALUES(?,?)",
+            [
+                (item["id"], json.dumps(item, ensure_ascii=False))
+                for item in reversed(s["history"][:delta])
+            ],
+        )
+        db.execute("DELETE FROM active_redemptions")
+        db.executemany(
+            "INSERT INTO active_redemptions VALUES(?,?)",
+            [(x["rid"], x["id"]) for x in s["queue"] + s["pending"] if x.get("rid")],
+        )
+        db.execute(
+            "REPLACE INTO settings VALUES(1,?)",
+            (
+                json.dumps(
+                    {k: v for k, v in s.items() if k != "history"}, ensure_ascii=False
+                ),
+            ),
+        )
+    stored_count = len(s["history"])
+
+
 def save():
     global revision
-    with db:
-        db.execute(
-            "REPLACE INTO settings VALUES(1,?)", (json.dumps(s, ensure_ascii=False),)
-        )
+    persist()
     revision += 1
 
 
@@ -165,7 +210,8 @@ async def background():
         if not s["panic"] and c["auto"] and not s["paused"]:
             if not q and songs:
                 idx = s.get("index", 0) % len(songs)
-                replay(s, songs[idx], bg=True)
+                with contextlib.suppress(ValueError):
+                    replay(s, songs[idx], bg=True)
                 s["index"] = idx + 1
                 save()
             elif (
@@ -184,7 +230,10 @@ async def lifespan(app):
     global api, loop
     loop = asyncio.get_running_loop()
     api = Services(s, save, control)
-    tasks = [asyncio.create_task(fn()) for fn in (api.events, api.maintain, background)]
+    tasks = [
+        asyncio.create_task(fn())
+        for fn in (api.events, api.monitor, api.maintain, background)
+    ]
     if __name__ == "__main__" and not testing:
         with contextlib.suppress(Exception):
             register()
@@ -285,6 +334,7 @@ async def socket(ws: WebSocket):
         while True:
             if not public and player is None and not ws.query_params.get("compact"):
                 player = ws
+                api.player_changed(True)
             marker = (revision, str(api.status), bool(watchers), player is ws)
             if marker != last:
                 await ws.send_json(snapshot(public) | dict(master=player is ws))
@@ -298,6 +348,7 @@ async def socket(ws: WebSocket):
         watchers.discard(ws)
         if player is ws:
             player = None
+            api.player_changed(False)
 
 
 @app.post("/api/upload")
@@ -308,17 +359,21 @@ async def upload(file: UploadFile, seconds: int):
     name = uid() + ext
     with (media / name).open("wb") as out:
         await asyncio.to_thread(shutil.copyfileobj, file.file, out)
-    replay(
-        s,
-        dict(
-            video=name,
-            title=file.filename,
-            seconds=seconds,
-            local=True,
-            channel="Локальный файл",
-            views=0,
-        ),
-    )
+    try:
+        replay(
+            s,
+            dict(
+                video=name,
+                title=file.filename,
+                seconds=seconds,
+                local=True,
+                channel="Локальный файл",
+                views=0,
+            ),
+        )
+    except ValueError as exc:
+        (media / name).unlink(missing_ok=True)
+        raise HTTPException(400, str(exc))
     save()
 
 
@@ -345,17 +400,26 @@ async def action(d: dict):
     try:
         if a == "tick":
             if t and t["id"] == d["id"] and not s["paused"]:
+                if not t.get("local") and d["value"] > s["pos"]:
+                    api.failures = 0
                 s["pos"] = max(0, int(d["value"]))
                 if not t.get("started"):
                     t.update(started=time.time(), status="Воспроизводится")
                     save()
                 elif s["pos"] % 10 == 0:
-                    with db:
-                        db.execute(
-                            "REPLACE INTO settings VALUES(1,?)",
-                            (json.dumps(s, ensure_ascii=False),),
-                        )
+                    persist()
             return {}
+        if a == "retryYoutube":
+            api.status["outage"] = False
+            api.failures = api.api_errors = 0
+            if not s["panic"]:
+                s["paused"] = False
+            save()
+            return {}
+        if a == "failed" and t and t["id"] == d.get("id") and not t.get("local"):
+            api.failure()
+            if api.status.get("outage"):
+                return {}
         if a == "auth":
             if s["account"]:
                 raise ValueError("Сначала отключите Twitch")
@@ -434,12 +498,15 @@ async def action(d: dict):
             s["pos"] = min(t["seconds"], max(0, int(d["value"])))
             s["seek"] = uid()
         elif a == "move" and x in q:
-            if d["index"] == 0 or x is t:
-                s["pos"] = 0
+            switching = (d["index"] == 0) != (x is t)
+            if switching:
+                t["resumePos"] = s["pos"]
                 if not s["panic"]:
                     s["paused"] = False
             q.remove(x)
             q.insert(d["index"], x)
+            if switching:
+                s["pos"] = q[0].pop("resumePos", 0)
         elif a == "shuffle":
             tail = q[1:]
             random.shuffle(tail)
@@ -453,7 +520,7 @@ async def action(d: dict):
             check(s, y, y.get("short"))
             s["pending"].remove(x)
             try:
-                limits(s, y)
+                limits(s, y, approval=True)
             except ValueError:
                 s["pending"].append(x)
                 raise
@@ -510,8 +577,10 @@ async def action(d: dict):
             selected = list(s["lists"][d["name"]] if d.get("name") else s["favorites"])
             if d.get("random"):
                 random.shuffle(selected)
+            trial = dict(s, queue=q.copy())
             for i in selected:
-                replay(s, i)
+                replay(trial, i)
+            s.update(queue=trial["queue"], paused=trial["paused"], pos=trial["pos"])
         elif (
             a in ("ended", "failed", "refund", "next", "skip", "pause", "play")
             and d.get("id")
