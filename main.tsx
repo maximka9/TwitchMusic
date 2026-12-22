@@ -50,6 +50,7 @@ declare global {
   }
 }
 import { media } from "./cloud/browser";
+import { commandHelp, settingHelp } from "./setting-help";
 const cloud = import.meta.env.MODE === "cloud";
 let connection: WebSocket | undefined,
   lastTick = 0,
@@ -996,8 +997,8 @@ function Add() {
 const labels: any = {
   cost: "Стоимость, баллы",
   cooldown: "Задержка награды, с",
-  streamMax: "На стрим",
-  viewerMax: "На зрителя за стрим",
+  streamMax: "Лимит заказов за стрим",
+  viewerMax: "Лимит на зрителя за стрим",
   reward: "Название награды",
   views: "Минимум просмотров",
   minimum: "Минимум секунд",
@@ -1072,7 +1073,11 @@ const labels: any = {
   widget: "Виджет",
   panic: "Экстренный стоп",
 };
-function fields(obj: any, keys: string[], action = "cfg") {
+function fields(
+  obj: any,
+  keys: string[],
+  action: keyof typeof settingHelp = "cfg",
+) {
   const options: any = {
     review: ["Нет", "Поиск", "Все"],
     skip: ["Спросить", "Вернуть", "Подтвердить"],
@@ -1091,6 +1096,8 @@ function fields(obj: any, keys: string[], action = "cfg") {
     <div className="fields">
       {keys.map((k) => {
         const val = obj[k],
+          help = settingHelp[action][k],
+          helpId = help ? `help-${action}-${k}` : undefined,
           change = (v: any) => {
             if (
               k === "restoreQueue" &&
@@ -1103,14 +1110,25 @@ function fields(obj: any, keys: string[], action = "cfg") {
             return api(action, { data: { [k]: v } });
           };
         return (
-          <label key={k}>
+          <label key={k} title={help}>
             {action == "widgetStyle" && k == "size"
               ? "Кегль"
-              : action == "keys" && k == "refund"
-                ? "Возврат"
-                : labels[k]}
+              : action == "widgetStyle" && k == "cost"
+                ? "Стоимость заказа"
+                : action == "keys" && k == "refund"
+                  ? "Возврат"
+                  : labels[k]}
+            {help && (
+              <span id={helpId} hidden>
+                {help}
+              </span>
+            )}
             {options[k] ? (
-              <select value={val} onChange={(e) => change(e.target.value)}>
+              <select
+                aria-describedby={helpId}
+                value={val}
+                onChange={(e) => change(e.target.value)}
+              >
                 {options[k].map((o: string) => (
                   <option key={o} value={o}>
                     {o || "Нет"}
@@ -1120,12 +1138,14 @@ function fields(obj: any, keys: string[], action = "cfg") {
             ) : typeof val == "boolean" ? (
               <input
                 type="checkbox"
+                aria-describedby={helpId}
                 checked={val}
                 onChange={() => change(!val)}
               />
             ) : (
               <input
                 key={String(val)}
+                aria-describedby={helpId}
                 type={
                   typeof val == "number"
                     ? "number"
@@ -1162,6 +1182,7 @@ function SettingsPage() {
                 <p>Награда Twitch · {s.rewardId}</p>
                 <button
                   className="primary"
+                  title="Переключает существующую награду Twitch на облачную панель или приостанавливает облачный приём."
                   onClick={() => {
                     if (
                       confirm(
@@ -1179,6 +1200,7 @@ function SettingsPage() {
                 </button>
                 <p>Модераторы · {s.moderators.join(", ") || "нет"}</p>
                 <button
+                  title="Указывает, какие аккаунты Twitch могут войти в панель как модераторы. Укажите числовые ID аккаунтов."
                   onClick={() => {
                     const ids = prompt(
                       "Числовые Twitch ID доверенных модераторов через запятую",
@@ -1215,7 +1237,7 @@ function SettingsPage() {
               }}
             >
               <div className="fields">
-                <label>
+                <label title="Идентификатор приложения из Twitch Developer Console. Для сохранения существующей награды используйте прежний Client ID.">
                   Client ID
                   <input
                     name="client"
@@ -1223,7 +1245,7 @@ function SettingsPage() {
                     defaultValue={s.client}
                   />
                 </label>
-                <label>
+                <label title="Секрет приложения Twitch из Developer Console. Он нужен для входа и работы с наградой.">
                   Client Secret
                   <input
                     type="password"
@@ -1231,7 +1253,7 @@ function SettingsPage() {
                     placeholder={s.configured ? "Сохранён" : ""}
                   />
                 </label>
-                <label>
+                <label title="Ключ YouTube Data API для поиска видео и проверки их данных.">
                   YouTube API Key
                   <input
                     name="youtube"
@@ -1240,14 +1262,23 @@ function SettingsPage() {
                   />
                 </label>
               </div>
-              <button className="primary">Сохранить ключи</button>
+              <button
+                className="primary"
+                title="Сохраняет введённые данные подключения в локальном приложении."
+              >
+                Сохранить ключи
+              </button>
             </form>
             {s.account.id ? (
-              <button onClick={() => api("disconnect")}>
+              <button
+                title="Отключает текущий канал Twitch от приложения."
+                onClick={() => api("disconnect")}
+              >
                 Отключить Twitch
               </button>
             ) : (
               <button
+                title="Открывает страницу Twitch, где можно разрешить приложению управлять наградой."
                 disabled={!s.client || !s.configured}
                 onClick={async () => {
                   let r = await api("auth");
@@ -1311,10 +1342,15 @@ function SettingsPage() {
               ];
               const change = (l: number, d: number) =>
                 api("commands", { data: { ...s.commands, [k]: [l, d] } });
+              const command = `!${k === "setvolume" ? "volume N" : k}`;
               return (
                 <div key={k} className="row">
-                  <b className="grow">!{k == "setvolume" ? "volume N" : k}</b>
+                  <b className="grow" title={commandHelp[k]}>
+                    {command}
+                  </b>
                   <select
+                    aria-label={`Доступ к команде ${command}`}
+                    title="Минимальная роль для выполнения команды. «Модераторы» разрешает её модераторам и владельцу канала."
                     value={level}
                     onChange={(e) => change(+e.target.value, delay)}
                   >
@@ -1326,6 +1362,8 @@ function SettingsPage() {
                   </select>
                   <input
                     type="number"
+                    aria-label={`Задержка команды ${command}, секунды`}
+                    title="Сколько секунд после выполнения нужно ждать до следующего вызова этой команды. 0 отключает задержку."
                     defaultValue={delay}
                     onBlur={(e) => change(level, +e.target.value)}
                   />
@@ -1342,7 +1380,12 @@ function SettingsPage() {
         </p>
         {fields(s.keys, Object.keys(s.keys), "keys")}
       </section>
-      <button onClick={() => api("session")}>Начать новую трансляцию</button>
+      <button
+        title="Начинает новый период статистики CAMCA Music и снимает блокировки, установленные до конца эфира."
+        onClick={() => api("session")}
+      >
+        Начать новую трансляцию
+      </button>
     </>
   );
 }
@@ -1447,6 +1490,7 @@ function Editor() {
         <div className="row wrap">
           <button
             className="primary"
+            title="Копирует адрес виджета. В OBS вставьте его в поле URL источника «Браузер»."
             disabled={cloud && !s.widgetKey}
             onClick={() =>
               copy(
@@ -1459,6 +1503,7 @@ function Editor() {
           </button>
           {cloud && s.owner && (
             <button
+              title="Отзывает старую ссылку. После замены скопируйте новый адрес в OBS."
               onClick={() => {
                 if (
                   confirm(
@@ -1471,11 +1516,23 @@ function Editor() {
               Заменить ссылку OBS
             </button>
           )}
-          <button onClick={() => set("#eee")}>Светлый</button>
-          <button onClick={() => set("#24242d")}>Тёмный</button>
+          <button
+            title="Показывает виджет на светлом фоне в предпросмотре."
+            onClick={() => set("#eee")}
+          >
+            Светлый
+          </button>
+          <button
+            title="Показывает виджет на тёмном фоне в предпросмотре."
+            onClick={() => set("#24242d")}
+          >
+            Тёмный
+          </button>
           <input
             type="file"
             accept="image/*"
+            aria-label="Изображение для фона предпросмотра OBS"
+            title="Подставляет изображение в фон предпросмотра, чтобы проверить, как виджет выглядит на сцене."
             onChange={(e) =>
               e.target.files?.[0] &&
               set(
@@ -1485,7 +1542,12 @@ function Editor() {
               )
             }
           />
-          <button onClick={() => run(test + 1)}>Тест</button>
+          <button
+            title="Заново показывает карточку и проигрывает анимацию её появления в предпросмотре."
+            onClick={() => run(test + 1)}
+          >
+            Тест
+          </button>
         </div>
         <div className="preview" style={{ background: bg }}>
           <Card
@@ -1509,6 +1571,7 @@ function Editor() {
         </div>
         <div className="row wrap">
           <button
+            title="Сохраняет текущий вид карточки как именованный пресет."
             onClick={() => {
               let name = prompt("Имя пресета");
               if (name) api("preset", { name });
@@ -1519,13 +1582,20 @@ function Editor() {
           {Object.keys(s.presets).map((name) => (
             <button
               key={name}
+              title={`Применяет настройки виджета из пресета «${name}».`}
               onClick={() => api("widgetStyle", { data: s.presets[name] })}
             >
               {name}
             </button>
           ))}
-          <button onClick={() => api("reset")}>Сброс</button>
           <button
+            title="Возвращает стандартные настройки оформления и содержимого виджета."
+            onClick={() => api("reset")}
+          >
+            Сброс
+          </button>
+          <button
+            title="Скачивает текущие настройки виджета в файл widget.json."
             onClick={() => download("widget.json", JSON.stringify(s.widget))}
           >
             Экспорт JSON
@@ -1533,6 +1603,8 @@ function Editor() {
           <input
             type="file"
             accept=".json"
+            aria-label="Импорт настроек виджета OBS из JSON"
+            title="Загружает настройки виджета из ранее сохранённого файла JSON."
             onChange={async (e) => {
               try {
                 api("widgetStyle", {
