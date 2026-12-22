@@ -129,3 +129,44 @@ def test_general_failure(panel):
     panel.api.failure = Mock()
     asyncio.run(failed(panel, t, 0))
     panel.api.failure.assert_called_once()
+
+
+def test_special_title_fallback(panel):
+    track = setup_order(panel)
+    track.update(title="FL@GMAN", channel="Release - Topic")
+    queries = []
+
+    async def lookup(path, **params):
+        assert not panel.s["billing"]
+        if path == "search":
+            queries.append(params["q"])
+            ids = [ID, "bad"] if len(queries) < 3 else ["bad", "good", "good"]
+            return {"items": [{"id": {"videoId": v}} for v in ids]}
+        item = result()["items"][0]
+        item["id"] = params["id"]
+        assert item["id"] in ("bad", "good")
+        item["snippet"].update(title="FL GMAN", channelTitle="Release")
+        if item["id"] == "bad":
+            item["contentDetails"]["duration"] = "PT6M"
+        return {"items": [item]}
+
+    panel.api.youtube = lookup
+    asyncio.run(failed(panel, track, 150))
+    plan = track["replacement"]
+    assert queries == ["Release FL@GMAN", "FL@GMAN", "FLAGMAN"]
+    assert plan["queries"][3] == "FL GMAN"
+    assert plan["title"] == "FL@GMAN" and plan["video"] == ID
+    assert "длительности" in plan["attempts"][0]["rejected"]["bad"]
+    assert track["video"] == "good" and track["rid"] == "r" and not panel.s["billing"]
+
+
+def test_query_cap_and_cache(panel):
+    panel.s["cfg"]["alternativeQueries"] = 2
+    panel.api.youtube = fake_api([])
+    for n in range(2):
+        t = setup_order(panel)
+        t.update(title="FL@GMAN", channel="Release - Topic", rid=str(n), id=str(n))
+        asyncio.run(failed(panel, t, 101))
+        assert len(t["replacement"]["attempts"]) == 2
+        assert panel.s["billing"][str(n)]["target"] == "CANCELED"
+    assert panel.api.youtube.await_count == 2

@@ -24,6 +24,7 @@ defaults = dict(
     adult=False,
     embed=False,
     alternatives=True,
+    alternativeQueries=5,
     review="Нет",
     refund=True,
     skip="Спросить",
@@ -375,6 +376,7 @@ def replay(s, t, place="end", bg=False):
         if k
         not in (
             "alternates",
+            "replacement",
             "errors",
             "rid",
             "rewardId",
@@ -426,86 +428,162 @@ PLAYER_ERRORS = {
 VIDEO_ERRORS = {2, 100, 101, 150}
 
 
-def song_query(t):
-    title = re.sub(
-        r"(?i)\b(official|music video|video|audio|lyrics?|visualizer|hd|4k|клип|официальный)\b",
-        " ",
-        t["title"],
-    )
-    title = " ".join(re.findall(r"\w+", title)) or t["title"]
-    artist = re.sub(r"(?i)(\s*-\s*topic|vevo|official)$", "", t["channel"]).strip()
-    if (
-        artist
-        and artist.casefold() not in title.casefold()
-        and not re.search(r"\s[-–—]\s", t["title"])
-    ):
-        title = artist + " " + title
-    return title
+def spellings(text):
+    import unicodedata
+
+    plain = re.sub(r"[^\w\s]", " ", text)
+    converted = text.translate(str.maketrans({"@": "A", "$": "S", "!": "I", "€": "E"}))
+    normalized = unicodedata.normalize("NFKC", plain).casefold().replace("ё", "е")
+    variants = [text, converted, plain, re.sub(r"[^\w\s]", "", text), normalized]
+    unique = {}
+    for v in variants:
+        v = " ".join(v.split())
+        if v:
+            unique.setdefault(v.casefold(), v)
+    return list(unique.values())
 
 
-def matches_artist(t, info):
-    parts = re.split(r"\s[-–—]\s", t["title"], maxsplit=1)
-    if len(parts) < 2:
-        return True
-    artist, song = parts
-    words = lambda value: set(re.findall(r"\w+", value.casefold()))
-    return bool(words(artist) & words(info["title"] + " " + info["channel"])) and bool(
-        words(song) & words(info["title"])
+def identity(t):
+    parts = re.split(r"\s+[-–—]\s+", t["title"], maxsplit=1)
+    if len(parts) == 2:
+        artist, song = parts
+    else:
+        artist = re.sub(r"(?i)(\s*-\s*topic|vevo|official)$", "", t["channel"]).strip()
+        song = t["title"]
+    song = (
+        re.sub(
+            r"(?i)\s*[(\[]\s*(?:official\s+)?(?:music video|video|audio|lyrics?|visualizer|клип|текст песни)\s*[)\]]",
+            "",
+            song,
+        ).strip()
+        or t["title"]
     )
+    return artist, song
+
+
+def search_plan(t):
+    artist, song = identity(t)
+    queries = spellings(song)
+    if artist and not song.casefold().startswith(artist.casefold() + " "):
+        queries.insert(0, artist + " " + song)
+    return dict(
+        title=t["title"],
+        channel=t["channel"],
+        seconds=t["seconds"],
+        video=t["video"],
+        artist=artist,
+        song=song,
+        queries=queries,
+        attempts=[],
+        seen=[t["video"]],
+    )
+
+
+def similarity(wanted, actual):
+    def words(value):
+        return set(re.findall(r"\w+", value.casefold().replace("ё", "е")))
+
+    return max(
+        (
+            len(words(x) & words(y)) / max(1, len(words(x)))
+            for x in spellings(wanted)
+            for y in spellings(actual)
+        ),
+        default=0,
+    )
+
+
+def reject(plan, vid, reason):
+    for attempt in reversed(plan["attempts"]):
+        if vid in attempt["ids"]:
+            attempt["rejected"][vid] = reason
+            return
 
 
 async def candidates(s, t, api):
-    query = song_query(t)
-    excluded = {e["video"] for e in t["errors"]}
-    ids = [
-        v for v in dict.fromkeys(await search_ids(s, query, api)) if v not in excluded
-    ]
+    plan = t["replacement"]
+    query = plan["queries"][len(plan["attempts"])]
+    attempt = dict(query=query, ids=[], rejected={}, found=0, duplicates=0)
+    plan["attempts"].append(attempt)
+    ids = attempt["ids"]
+    for vid in await search_ids(s, query, api):
+        if vid in plan["seen"]:
+            attempt["duplicates"] += 1
+        else:
+            ids.append(vid)
+            plan["seen"].append(vid)
     if not ids:
         return []
     response = await api(
         "videos", part="snippet,contentDetails,status,statistics", id=",".join(ids)
     )
+    by_id = {item["id"]: item for item in response["items"]}
     ranked = []
-    tolerance = max(12, min(45, t["seconds"] * 0.15))
-    for raw in response["items"]:
-        if raw["id"] not in ids:
-            continue
-        info = metadata(raw)
+    tolerance = max(12, min(45, plan["seconds"] * 0.15))
+    for vid in ids:
+        info = metadata(by_id[vid]) if vid in by_id else None
         if not info or info["unembeddable"] or info["live"] or info["premiere"]:
+            reject(
+                plan,
+                vid,
+                "Встраивание запрещено"
+                if info and info["unembeddable"]
+                else "Недоступно или эфир",
+            )
             continue
-        delta = abs(info["seconds"] - t["seconds"])
-        relevance = score(query, info)
-        if delta > tolerance or relevance < 0.7 or not matches_artist(t, info):
-            continue
-        ranked.append((relevance - 0.2 * delta / tolerance, info))
+        delta = abs(info["seconds"] - plan["seconds"])
+        title = similarity(plan["song"], info["title"])
+        artist = (
+            similarity(plan["artist"], info["channel"] + " " + info["title"])
+            if plan["artist"]
+            else 1
+        )
+        if title < 0.7:
+            reject(plan, vid, "Не совпало название")
+        elif artist < 0.5:
+            reject(plan, vid, "Не совпал исполнитель")
+        elif delta > tolerance:
+            reject(plan, vid, f"Разница длительности {delta} с")
+        elif any(
+            w in info["title"].casefold() and w not in plan["title"].casefold()
+            for w in (
+                "remix",
+                "cover",
+                "nightcore",
+                "slowed",
+                "karaoke",
+                "sped up",
+                "reaction",
+            )
+        ):
+            reject(plan, vid, "Другая версия трека")
+        else:
+            ranked.append(
+                (0.55 * title + 0.3 * artist + 0.15 * (1 - delta / tolerance), info)
+            )
     ranked.sort(key=lambda pair: pair[0], reverse=True)
+    attempt["found"] = len(ranked)
     return [info for _, info in ranked]
 
 
 def take_alternative(s, t):
-    checked = {e["video"] for e in t["errors"]}
-    if len(checked) >= 6:
-        return None
     while t["alternates"]:
         info = t["alternates"].pop(0)
-        if info["video"] in checked:
-            continue
-        candidate = t | info
         try:
-            check(s, candidate, info["short"])
-        except ValueError:
-            continue
-        others = [x for x in s["queue"] + s["pending"] if x is not t]
-        if any(x["video"] == info["video"] for x in others):
-            continue
-        if s["cfg"]["repeat"] and any(
-            x.get("video") == info["video"]
-            and time.time() - x["at"] < 60 * s["cfg"]["repeat"]
-            for x in s["history"]
-        ):
-            continue
-        cap = s["cfg"]["minutes"] * 60
-        if cap and sum(x["seconds"] for x in others) + info["seconds"] > cap:
-            continue
-        return info
+            check(s, t | info, info["short"])
+            others = [x for x in s["queue"] + s["pending"] if x is not t]
+            if any(x["video"] == info["video"] for x in others):
+                raise ValueError("Уже в очереди")
+            if s["cfg"]["repeat"] and any(
+                x.get("video") == info["video"]
+                and time.time() - x["at"] < 60 * s["cfg"]["repeat"]
+                for x in s["history"]
+            ):
+                raise ValueError("Недавно проигран")
+            cap = s["cfg"]["minutes"] * 60
+            if cap and sum(x["seconds"] for x in others) + info["seconds"] > cap:
+                raise ValueError("Лимит длительности очереди")
+            return info
+        except ValueError as exc:
+            reject(t["replacement"], info["video"], str(exc))
     return None

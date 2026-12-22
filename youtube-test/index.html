@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <title>CAMCA · Проверка YouTube</title>
+  <style>
+    body {
+      color-scheme: dark;
+      background: #101014;
+      color: #fafafa;
+      font: 16px system-ui;
+      max-width: 780px;
+      margin: 6vh auto;
+      padding: 16px;
+    }
+    input,
+    button {
+      padding: 12px;
+      border: 1px solid #444;
+      border-radius: 10px;
+      font: inherit;
+    }
+    form {
+      display: flex;
+      gap: 8px;
+    }
+    input {
+      flex: 1;
+      min-width: 0;
+    }
+    button {
+      background: #794bcc;
+      color: white;
+      cursor: pointer;
+    }
+    #host {
+      margin: 18px 0;
+      background: black;
+      aspect-ratio: 16/9;
+      min-height: 200px;
+    }
+    iframe {
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+    p {
+      color: #bbb;
+    }
+    li {
+      margin: 10px 0;
+    }
+  </style>
+  <h1>Проверка YouTube</h1>
+  <p id="origin"></p>
+  <form>
+    <input
+      required
+      aria-label="Видео"
+      placeholder="Ссылка YouTube или ID видео"
+    /><button>Проверить</button>
+  </form>
+  <div id="host"></div>
+  <strong id="status">Загрузка YouTube IFrame API…</strong>
+  <p>
+    Если запуск заблокирован, нажмите ▶ в плеере. Проверка засчитывается после
+    трёх секунд воспроизведения.
+  </p>
+  <ol></ol>
+  <script>
+    const $ = (q) => document.querySelector(q);
+    $("#origin").textContent = location.origin;
+    const statusLine = $("#status");
+    let player,
+      timer,
+      run = 0;
+    const reasons = {
+      2: "Неверный ID",
+      5: "Ошибка HTML5",
+      100: "Видео недоступно",
+      101: "Запрет встраивания",
+      150: "Запрет встраивания",
+      153: "Не передан Referer или идентификатор клиента",
+    };
+    window.onYouTubeIframeAPIReady = () =>
+      (statusLine.textContent = "Готово к проверке");
+    function loadError() {
+      statusLine.textContent = "Не удалось загрузить YouTube IFrame API";
+    }
+    setTimeout(() => {
+      if (!window.YT?.Player) loadError();
+    }, 15000);
+    $("form").onsubmit = (e) => {
+      e.preventDefault();
+      const raw = $("input").value.trim();
+      let id = raw;
+      try {
+        const u = new URL(raw);
+        id =
+          u.searchParams.get("v") ||
+          u.pathname.split("/").filter(Boolean).pop();
+      } catch {}
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(id)) {
+        statusLine.textContent = "Проверьте ID видео";
+        return;
+      }
+      if (!window.YT?.Player) {
+        loadError();
+        return;
+      }
+      const seq = ++run;
+      clearInterval(timer);
+      player?.destroy();
+      const el = document.createElement("div");
+      $("#host").replaceChildren(el);
+      statusLine.textContent = "Проверяем " + id;
+      let done = false,
+        started = Date.now(),
+        first = null;
+      function finish(reason) {
+        if (done || seq !== run) return;
+        done = true;
+        clearInterval(timer);
+        const row = document.createElement("li");
+        row.textContent = id + " · " + reason;
+        $("ol").prepend(row);
+        statusLine.textContent = reason;
+      }
+      player = new YT.Player(el, {
+        videoId: id,
+        playerVars: { origin: location.origin, playsinline: 1 },
+        events: {
+          onReady: (e) => {
+            e.target.mute();
+            e.target.playVideo();
+          },
+          onError: (e) =>
+            finish(
+              "Ошибка " + e.data + " · " + (reasons[e.data] || "Ошибка плеера"),
+            ),
+          onAutoplayBlocked: () =>
+            (statusLine.textContent = "Нажмите ▶ в плеере"),
+        },
+      });
+      timer = setInterval(() => {
+        if (Date.now() - started > 25000)
+          return finish("Тайм-аут, результат не установлен");
+        if (player.getPlayerState?.() === 1) {
+          const n = player.getCurrentTime();
+          first ??= n;
+          if (n - first >= 3) finish("Воспроизведение подтверждено");
+        }
+      }, 250);
+    };
+  </script>
+  <script
+    src="https://www.youtube.com/iframe_api"
+    async
+    onerror="loadError()"
+  ></script>
+</html>

@@ -11,6 +11,8 @@ from music import (
     PLAYER_ERRORS,
     VIDEO_ERRORS,
     candidates,
+    search_plan,
+    reject,
     take_alternative,
     uid,
     initial,
@@ -575,21 +577,35 @@ async def playback_failure(t, code):
     elif s["cfg"]["alternatives"] and (code in (101, 150) or "alternates" in t):
         searching.add(t["id"])
         try:
-            if "alternates" not in t:
+            if "replacement" not in t:
+                t["replacement"] = search_plan(t)
+                t["alternates"] = []
+            plan = t["replacement"]
+            reject(plan, t["video"], reason)
+            info = None
+            while len(t["errors"]) <= 5:
+                info = take_alternative(s, t)
+                if info or len(plan["attempts"]) >= min(
+                    len(plan["queries"]), s["cfg"]["alternativeQueries"]
+                ):
+                    break
                 save()
                 try:
                     options = await candidates(s, t, api.youtube)
                 except Exception as exc:
-                    options = []
-                    reason += " · " + (
+                    detail = (
                         str(exc)
                         if isinstance(exc, ValueError)
                         else "Ошибка поиска на YouTube"
                     )
+                    plan["attempts"][-1]["error"] = detail
+                    reason += " · " + detail
+                    options = []
                 if not any(item is t for item in s["queue"]):
                     return {}
+                if plan["attempts"][-1].get("error"):
+                    break
                 t["alternates"] = options
-            info = take_alternative(s, t)
             if info:
                 t.update(info)
                 t["reason"] = reason + f" · Замена {len(t['errors'])} из 5"
@@ -709,6 +725,7 @@ async def action(d: dict):
                     for k, v in data.items()
                 )
                 or not 1 <= data.get("lastVolume", 1) <= 100
+                or not 1 <= data.get("alternativeQueries", 1) <= 5
                 or data.get("volume", 0) > 100
                 or not data.get("cost", 1)
             ):

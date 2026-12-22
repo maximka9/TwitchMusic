@@ -63,8 +63,10 @@ try {
   await page.evaluate(() => window.finish());
   await page.waitForSelector(".art");
   await page.locator("aside [title='История']").click();
+  await page.locator("article summary").filter({hasText:/найдено 1/}).waitFor();
+  await page.locator("article details summary").click();
   await page
-    .locator("article")
+    .locator("article details")
     .getByText(/replacement · YouTube 100/)
     .waitFor();
   assert.deepEqual(errors, []);

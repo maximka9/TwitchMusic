@@ -641,6 +641,30 @@ function block(x: any, kind: string) {
       minutes: 0,
     });
 }
+function Replacement({ track }: any) {
+  const plan = track.replacement;
+  if (!plan) return null;
+  return (
+    <details>
+      <summary>
+        Поиск замен · {plan.title} · найдено{" "}
+        {plan.attempts.reduce((n: number, a: any) => n + a.found, 0)}
+      </summary>
+      {plan.attempts.map((a: any) => (
+        <div key={a.query}>
+          <small>
+            «{a.query}» · найдено {a.found} · повторов {a.duplicates} {a.error}
+          </small>
+          {Object.entries(a.rejected).map(([v, r]) => (
+            <small key={v}>
+              {v} · {String(r)}
+            </small>
+          ))}
+        </div>
+      ))}
+    </details>
+  );
+}
 function row(x: any, i: number, mode: string, list = "") {
   const id = x.id,
     bill = s.billing[x.rid],
@@ -685,6 +709,7 @@ function row(x: any, i: number, mode: string, list = "") {
               · {x.status}
             </small>
           )}
+          {mode == "history" && <Replacement track={x} />}
           {mode == "history" && (
             <small>
               {x.status} {x.reason}{" "}
@@ -937,6 +962,7 @@ const labels: any = {
   premiere: "Премьеры",
   adult: "18+",
   embed: "Разрешить запрет встраивания",
+  alternativeQueries: "Запросов на замену (1–5)",
   alternatives: "Автоматически искать другие версии при ошибках 101 и 150",
   review: "Проверять",
   refund: "Автовозврат",
@@ -1136,7 +1162,7 @@ function SettingsPage() {
         ],
         [
           "Правила заказов",
-          "search shorts live premiere adult embed alternatives review refund skip region",
+          "search shorts live premiere adult embed alternatives alternativeQueries review refund skip region",
         ],
         ["Приложение", "accent background interrupt"],
         [
@@ -1886,6 +1912,7 @@ function App() {
                             {t.avatar && <img src={t.avatar} />} {t.user} ·{" "}
                             {stamp(t.at)} · {t.cost} б.
                           </p>
+                          <Replacement track={t} />
                           <small>
                             {t.reason && (
                               <span role="status">
