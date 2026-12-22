@@ -1,0 +1,30 @@
+﻿{
+  "name": "camca-room",
+  "main": "room.ts",
+  "compatibility_date": "2026-12-22",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "camca-music",
+      "database_id": "af473404-2eb5-418a-b3e1-9d483538b454"
+    }
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM",
+        "class_name": "Room"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Room"
+      ]
+    }
+  ]
+}

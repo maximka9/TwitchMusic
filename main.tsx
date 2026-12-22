@@ -49,13 +49,21 @@ declare global {
     onYouTubeIframeAPIReady: any;
   }
 }
+import { media } from "./cloud/browser";
+const cloud = import.meta.env.MODE === "cloud";
+let connection: WebSocket | undefined,
+  lastTick = 0,
+  lastPosition = 0,
+  runningSince = 0;
 const publicView = location.pathname == "/widget",
   compact = location.pathname == "/compact";
-if (location.hash) {
+if (location.hash && (!cloud || publicView)) {
   sessionStorage.keyToken = location.hash.slice(1);
   history.replaceState(null, "", location.pathname);
 }
-const auth = { Authorization: "Bearer " + sessionStorage.keyToken };
+const auth: Record<string, string> = cloud
+  ? {}
+  : { Authorization: "Bearer " + sessionStorage.keyToken };
 let s: any = {},
   c: any = {},
   q: any[] = [],
@@ -71,6 +79,18 @@ const url = (x: any) =>
   x.local ? "/media/" + x.video : "https://youtu.be/" + x.video;
 async function api(a: string, data: any = {}) {
   try {
+    if (cloud && a === "tick") {
+      if (!s.master || !connection || connection.readyState !== 1) return {};
+      s.pos = Math.floor(data.value);
+      lastPosition = s.pos;
+      runningSince = performance.now();
+      send({});
+      if (!lastTick || performance.now() - lastTick > 15000) {
+        lastTick = performance.now();
+        connection.send(JSON.stringify(data));
+      }
+      return {};
+    }
     if (a === "seek" || (a === "cfg" && data.data?.volume !== undefined))
       data = { ...data, client: source, sequence: ++sliderSequence };
     const r = await fetch("/api", {
@@ -241,6 +261,7 @@ function Player({ x, clip = false }: any) {
   const paused = s.paused,
     pos = s.pos;
   useEffect(() => {
+    let fileURL = "";
     let alive = true,
       local = x.local,
       host = ref.current!,
@@ -305,7 +326,21 @@ function Player({ x, clip = false }: any) {
       v.muted = true;
       v.volume = 0;
       v.controls = !clip;
-      v.src = url(x);
+      if (cloud) {
+        media(x.video)
+          .then((blob) => {
+            if (alive) {
+              fileURL = URL.createObjectURL(blob);
+              v.src = fileURL;
+            }
+          })
+          .catch(() => {
+            if (!clip) {
+              notify("Файл отсутствует в браузере плеера");
+              fail();
+            }
+          });
+      } else v.src = url(x);
       v.onloadedmetadata = () => start(v);
       v.onended = () => event("ended");
       v.onerror = () => fail();
@@ -372,6 +407,7 @@ function Player({ x, clip = false }: any) {
       p.current?.destroy?.();
       p.current = null;
       host.replaceChildren();
+      if (fileURL) URL.revokeObjectURL(fileURL);
     };
   }, [x.id, x.video]);
   useEffect(() => {
@@ -926,6 +962,21 @@ function Add() {
             v.src = URL.createObjectURL(file);
             v.onerror = () => notify("Не удалось прочитать файл");
             v.onloadedmetadata = async () => {
+              if (cloud) {
+                const video = crypto.randomUUID();
+                try {
+                  await media(video, file);
+                  await api("file", {
+                    title: file.name,
+                    video,
+                    seconds: Math.ceil(v.duration),
+                  });
+                } catch {
+                  notify("Недостаточно места в браузере");
+                }
+                URL.revokeObjectURL(v.src);
+                return;
+              }
               const body = new FormData();
               body.append("file", file);
               const r = await fetch(
@@ -1101,59 +1152,125 @@ function SettingsPage() {
     <>
       <section>
         <h2>Подключения</h2>
-        <p>Адрес перенаправления Twitch · http://localhost:8765/callback</p>
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            const f = e.currentTarget;
-            if (await api("credentials", Object.fromEntries(new FormData(f)))) {
-              notify("Ключи сохранены");
-              f.reset();
-            }
-          }}
-        >
-          <div className="fields">
-            <label>
-              Client ID
-              <input
-                name="client"
-                readOnly={!!s.account.id}
-                defaultValue={s.client}
-              />
-            </label>
-            <label>
-              Client Secret
-              <input
-                type="password"
-                name="secret"
-                placeholder={s.configured ? "Сохранён" : ""}
-              />
-            </label>
-            <label>
-              YouTube API Key
-              <input
-                name="youtube"
-                type="password"
-                placeholder={s.status.youtube != "off" ? "Сохранён" : ""}
-              />
-            </label>
-          </div>
-          <button className="primary">Сохранить ключи</button>
-        </form>
-        {s.account.id ? (
-          <button onClick={() => api("disconnect")}>Отключить Twitch</button>
+        {cloud ? (
+          <>
+            <p>
+              Канал · {s.account.name} · {s.owner ? "Владелец" : "Модератор"}
+            </p>
+            {s.owner && (
+              <>
+                <p>Награда Twitch · {s.rewardId}</p>
+                <button
+                  className="primary"
+                  onClick={() => {
+                    if (
+                      confirm(
+                        s.active
+                          ? "Остановить облачный приём и приостановить награду?"
+                          : "Закройте локальный EXE через трей. Подключить существующую награду к облаку?",
+                      )
+                    )
+                      api(s.active ? "deactivate" : "activate");
+                  }}
+                >
+                  {s.active
+                    ? "Отключить облачный приём"
+                    : "Подключить облачную награду"}
+                </button>
+                <p>Модераторы · {s.moderators.join(", ") || "нет"}</p>
+                <button
+                  onClick={() => {
+                    const ids = prompt(
+                      "Числовые Twitch ID доверенных модераторов через запятую",
+                      s.moderators.join(", "),
+                    );
+                    if (ids !== null)
+                      api("moderators", {
+                        ids: ids.split(/[,\s]+/).filter(Boolean),
+                      });
+                  }}
+                >
+                  Изменить доступ
+                </button>
+              </>
+            )}
+            <p>
+              Файлы хранятся в этом браузере. Горячие клавиши работают при
+              фокусе панели.
+            </p>
+          </>
         ) : (
-          <button
-            disabled={!s.client || !s.configured}
-            onClick={async () => {
-              let r = await api("auth");
-              if (r) location.href = r.url;
-            }}
-          >
-            Войти через Twitch
-          </button>
+          <>
+            <p>Адрес перенаправления Twitch · http://localhost:8765/callback</p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const f = e.currentTarget;
+                if (
+                  await api("credentials", Object.fromEntries(new FormData(f)))
+                ) {
+                  notify("Ключи сохранены");
+                  f.reset();
+                }
+              }}
+            >
+              <div className="fields">
+                <label>
+                  Client ID
+                  <input
+                    name="client"
+                    readOnly={!!s.account.id}
+                    defaultValue={s.client}
+                  />
+                </label>
+                <label>
+                  Client Secret
+                  <input
+                    type="password"
+                    name="secret"
+                    placeholder={s.configured ? "Сохранён" : ""}
+                  />
+                </label>
+                <label>
+                  YouTube API Key
+                  <input
+                    name="youtube"
+                    type="password"
+                    placeholder={s.status.youtube != "off" ? "Сохранён" : ""}
+                  />
+                </label>
+              </div>
+              <button className="primary">Сохранить ключи</button>
+            </form>
+            {s.account.id ? (
+              <button onClick={() => api("disconnect")}>
+                Отключить Twitch
+              </button>
+            ) : (
+              <button
+                disabled={!s.client || !s.configured}
+                onClick={async () => {
+                  let r = await api("auth");
+                  if (r) location.href = r.url;
+                }}
+              >
+                Войти через Twitch
+              </button>
+            )}
+          </>
         )}
-        <small>Осталось поисков по локальному счётчику · {s.quota.left}</small>
+        <small>
+          {cloud
+            ? "Осталось поисков в облаке"
+            : "Осталось поисков по локальному счётчику"}{" "}
+          · {s.quota.left}
+        </small>
+        {cloud && (
+          <small>
+            Запросы метаданных YouTube за день · {s.quota.videoCalls || 0} /
+            9500
+          </small>
+        )}
       </section>
       {[
         [
@@ -1170,12 +1287,14 @@ function SettingsPage() {
           "closeTab exitDelay stayBackground startup openBrowser restoreQueue autoResume",
         ],
         ["Чат Twitch", "chat greeting rejection"],
-      ].map(([title, keys]) => (
-        <section key={title}>
-          <h2>{title}</h2>
-          {fields(c, keys.split(" "))}
-        </section>
-      ))}
+      ]
+        .filter(([title]) => !cloud || title !== "Система")
+        .map(([title, keys]) => (
+          <section key={title}>
+            <h2>{title}</h2>
+            {fields(c, keys.split(" "))}
+          </section>
+        ))}
       <section>
         <details>
           <summary>Права команд и задержки в секундах</summary>
@@ -1328,11 +1447,30 @@ function Editor() {
         <div className="row wrap">
           <button
             className="primary"
-            onClick={() => copy(location.origin + "/widget")}
+            disabled={cloud && !s.widgetKey}
+            onClick={() =>
+              copy(
+                location.origin + "/widget" + (cloud ? "#" + s.widgetKey : ""),
+              )
+            }
           >
             <Copy />
             Ссылка OBS
           </button>
+          {cloud && s.owner && (
+            <button
+              onClick={() => {
+                if (
+                  confirm(
+                    "Заменить ссылку OBS? Старый адрес перестанет работать.",
+                  )
+                )
+                  api("rotate");
+              }}
+            >
+              Заменить ссылку OBS
+            </button>
+          )}
           <button onClick={() => set("#eee")}>Светлый</button>
           <button onClick={() => set("#24242d")}>Тёмный</button>
           <input
@@ -1697,6 +1835,7 @@ const nav: any[] = [
   ["settings", "Настройки", Settings],
 ];
 function App() {
+  const [login, setLogin] = useState(false);
   const [page, set] = useState(location.pathname.slice(1)),
     [collapsed, fold] = useState(false),
     [toast, msg] = useState(""),
@@ -1713,19 +1852,53 @@ function App() {
     timer.current = setTimeout(() => msg(""), 5000);
   };
   useEffect(() => {
-    if (!publicView && !sessionStorage.keyToken) return;
-    function connect() {
-      let ws = new WebSocket(
-        "ws://" +
+    if (!cloud && !publicView && !sessionStorage.keyToken) return;
+    if (cloud && publicView && !sessionStorage.keyToken) return;
+    let retry = 1200;
+    async function connect() {
+      if (cloud && !publicView) {
+        try {
+          const r = await fetch("/session", { cache: "no-store" });
+          if (r.status === 401 || r.status === 403) {
+            setLogin(true);
+            return;
+          }
+          if (!r.ok) throw Error();
+        } catch {
+          setTimeout(connect, 5000);
+          return;
+        }
+      }
+      const ws = new WebSocket(
+        (cloud ? "wss://" : "ws://") +
           location.host +
           "/ws" +
           (publicView ? "?widget=1" : compact ? "?compact=1" : ""),
+        cloud && publicView ? [sessionStorage.keyToken] : [],
       );
+      connection = ws;
       ws.onopen = () => {
-        if (!publicView) ws.send(sessionStorage.keyToken);
+        if (!cloud && !publicView) ws.send(sessionStorage.keyToken);
       };
       ws.onmessage = (e) => {
-        s = { ...s, ...JSON.parse(e.data) };
+        const data = JSON.parse(e.data);
+        if (cloud) {
+          retry = 1200;
+          if (
+            s.master &&
+            data.master &&
+            s.queue?.[0]?.id === data.queue?.[0]?.id &&
+            s.queue?.[0]?.video === data.queue?.[0]?.video &&
+            s.seek === data.seek &&
+            data.pos !== 0
+          )
+            data.pos = s.pos;
+          if (s.queue?.[0]?.id !== data.queue?.[0]?.id || s.seek !== data.seek)
+            lastTick = 0;
+          lastPosition = data.pos;
+          runningSince = performance.now();
+        }
+        s = { ...s, ...data };
         c = s.cfg || {};
         q = s.queue || [];
         t = q[0];
@@ -1734,10 +1907,65 @@ function App() {
       };
       ws.onclose = () => {
         off(true);
-        if (!quitting.current) setTimeout(connect, 1600);
+        if (!quitting.current)
+          setTimeout(
+            connect,
+            cloud ? (retry = Math.min(30000, retry * 2)) : 1600,
+          );
       };
     }
     connect();
+    if (cloud) {
+      window.setInterval(() => {
+        if (
+          !s.master &&
+          !s.paused &&
+          runningSince &&
+          connection?.readyState === 1
+        ) {
+          const x = publicView ? s.track : t;
+          if (x?.seconds) {
+            s.pos = Math.min(
+              x.seconds,
+              lastPosition +
+                Math.floor((performance.now() - runningSince) / 1000),
+            );
+            render({});
+          }
+        }
+      }, 1000);
+      if (!publicView)
+        window.addEventListener("keydown", (event) => {
+          if (
+            !s.keys ||
+            event.repeat ||
+            /INPUT|TEXTAREA|SELECT/.test((event.target as HTMLElement).tagName)
+          )
+            return;
+          const code =
+            event.key === " "
+              ? "space"
+              : event.key.toLowerCase().replace(/^arrow/, "");
+          const combo = [
+            event.ctrlKey && "ctrl",
+            event.altKey && "alt",
+            event.shiftKey && "shift",
+            code,
+          ]
+            .filter(Boolean)
+            .join("+");
+          for (const [a, v] of Object.entries(s.keys) as [string, string][]) {
+            if (
+              v &&
+              combo === (v.includes("+") ? v : "ctrl+alt+" + v).toLowerCase()
+            ) {
+              event.preventDefault();
+              api(a);
+              break;
+            }
+          }
+        });
+    }
     window.onpopstate = () => set(location.pathname.slice(1));
   }, []);
   function go(v: string) {
@@ -1752,12 +1980,40 @@ function App() {
         Работа CAMCA Music завершена. Вкладку можно закрыть.
       </div>
     );
+  if (cloud && login) {
+    const why = new URLSearchParams(location.search).get("login");
+    return (
+      <div className="empty">
+        <AudioLines size={42} />
+        <h2>CAMCA Music</h2>
+        <p>
+          {why === "denied"
+            ? "Нет доступа к этому каналу"
+            : why === "failed"
+              ? "Проверьте доступ Twitch и существующую награду"
+              : why === "cancelled"
+                ? "Вход отменён"
+                : "Управление музыкой канала"}
+        </p>
+        <a
+          className="primary"
+          style={{ padding: 14, borderRadius: 12 }}
+          href="/login"
+        >
+          Войти через Twitch
+        </a>
+        <a style={{ marginTop: 18 }} href="/login?moderator=1">
+          Войти как модератор
+        </a>
+      </div>
+    );
+  }
   if (offline)
     return (
       <div className="empty">
         <AudioLines />
         <h2>CAMCA Music</h2>
-        {sessionStorage.keyToken
+        {cloud || sessionStorage.keyToken
           ? "Подключение…"
           : "Откройте панель через значок CAMCA Music в трее"}
       </div>
@@ -1791,7 +2047,7 @@ function App() {
           <button
             onClick={() =>
               window.open(
-                "/compact#" + sessionStorage.keyToken,
+                cloud ? "/compact" : "/compact#" + sessionStorage.keyToken,
                 "_blank",
                 "width=480,height=820",
               )
@@ -1800,7 +2056,16 @@ function App() {
             <Maximize2 size={18} />
             <span>Компактный режим</span>
           </button>
-          <button title="Выйти из приложения" onClick={() => askExit(true)}>
+          <button
+            title="Выйти из приложения"
+            onClick={() =>
+              cloud
+                ? fetch("/logout", { method: "POST" }).then(() =>
+                    location.replace("/"),
+                  )
+                : askExit(true)
+            }
+          >
             <Power size={18} />
             <span>Выйти из приложения</span>
           </button>

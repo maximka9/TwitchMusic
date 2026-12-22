@@ -11,3 +11,8 @@ __pycache__/
 .env*
 *.exe
 
+
+.wrangler/
+.dev.vars*
+cloud-dist/
+*.local.sql
