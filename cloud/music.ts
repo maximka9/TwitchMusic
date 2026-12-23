@@ -254,7 +254,6 @@ export class Youtube {
   constructor(
     public s: Data,
     private key: string,
-    private catalog: string[][] = [],
   ) {}
   async get(method: string, params: Record<string, string>) {
     if (method === "videos") {
@@ -341,40 +340,6 @@ export class Youtube {
       });
   }
   async add(base: Data) {
-    if (this.s.output === "desktop") {
-      const q = base.query.trim().toLowerCase();
-      ensure(
-        q && !/^(https?:|www\.)/i.test(q),
-        "Desktop: используйте название из библиотеки. Для YouTube нужен браузер",
-      );
-      ensure(!base.rid || this.s.cfg.search, "Поиск выключен");
-      const matches = this.catalog.filter(([, title]) =>
-        title.toLowerCase().includes(q),
-      );
-      const exact = matches.filter(([, title]) => title.toLowerCase() === q);
-      const choices = exact.length ? exact : matches;
-      ensure(
-        choices.length === 1,
-        choices.length ? "Уточните название трека" : "Нет в библиотеке Desktop",
-      );
-      const [video, title] = choices[0];
-      const track: Data = {
-        ...base,
-        video,
-        title,
-        local: true,
-        desktop: true,
-        seconds: 0,
-        channel: "Desktop",
-        views: 0,
-      };
-      check(this.s, track);
-      if (base.rid && ["Все", "Поиск"].includes(this.s.cfg.review)) {
-        track.status = "На проверке";
-        this.s.pending.push(track);
-      } else enqueue(this.s, track, base.place);
-      return track;
-    }
     const s = this.s,
       q = base.query,
       { video, short } = parse(q);

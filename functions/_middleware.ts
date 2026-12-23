@@ -33,11 +33,7 @@ export const onRequest: PagesFunction<{
   headers.delete("X-Session");
   if (
     !["/login", "/callback", "/eventsub"].includes(path) &&
-    !(
-      path === "/ws" &&
-      (u.searchParams.get("widget") === "1" ||
-        u.searchParams.get("desktop") === "1")
-    )
+    !(path === "/ws" && u.searchParams.get("widget") === "1")
   ) {
     const token = cookie(request, "__Host-camca");
     if (!token) return deny(401);

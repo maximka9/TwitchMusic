@@ -329,31 +329,6 @@ test("Pages middleware, D1, real hibernating WebSockets and webhook challenge", 
     });
     assert.equal(widget.cfg, undefined);
     assert.equal(widget.widgetKey, undefined);
-    const command = d => req("/api",{method:"POST",headers:{cookie,origin},body:JSON.stringify(d)});
-    const token="a".repeat(64), auth={Authorization:"Bearer "+token};
-    const rejected=async()=>assert.equal((await req("/ws?desktop=1",{headers:{...auth,origin,Upgrade:"websocket"}})).status,403);
-    await rejected();
-    assert.equal((await command({a:"pair",hash:await digest(token)})).status,200);
-    const device=await connect("/ws?desktop=1",auth);
-    assert(!device.active);
-    assert.equal(device.cfg,undefined);
-    assert.equal(device.widgetKey,undefined);
-    const desktop=sockets.at(-1);
-    const next=()=>new Promise(resolve=>desktop.addEventListener("message",e=>resolve(JSON.parse(e.data)),{once:true}));
-    let msg=next();
-    desktop.send(JSON.stringify({catalog:[["b".repeat(64),"Song"]]}));
-    await msg;
-    msg=next();
-    assert.equal((await command({a:"output",value:"desktop"})).status,200);
-    assert((await msg).active);
-    msg=next();
-    assert.equal((await command({a:"add",query:"Song",place:"now"})).status,200);
-    const track=await msg;
-    assert.equal(track.title,"Song");
-    assert.equal(track.desktop,true);
-    await command({a:"unpair"});
-    await rejected();
-    await command({a:"output",value:"browser"});
     const rotate = await req("/api", {
       method: "POST",
       headers: { cookie, origin },
