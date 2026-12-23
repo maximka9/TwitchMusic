@@ -7,6 +7,7 @@ import {
   Youtube,
   ensure,
   duplicate,
+  finish,
 } from "./music";
 import {
   origin,
@@ -114,11 +115,48 @@ export class Room extends DurableObject<Env> {
       (a, b) => a.deserializeAttachment().at - b.deserializeAttachment().at,
     )[0];
   }
+  available() {
+    const a = this.master()?.deserializeAttachment();
+    return (
+      !!a &&
+      !(this.s.queue[0]?.desktop && a.kind !== "desktop") &&
+      !(
+        a.kind === "desktop" &&
+        a.engine === "network" &&
+        a.trackId === this.s.queue[0]?.id
+      )
+    );
+  }
+  receiving() {
+    return this.available() || Date.now() < (this.device.until || 0);
+  }
+  async availability() {
+    if (this.available()) {
+      if (this.device.until) {
+        delete this.device.until;
+        await this.saveDevice();
+        await this.schedule(100);
+      }
+    } else if (!this.device.until) {
+      this.device.until = Date.now() + 30000;
+      await this.saveDevice();
+      await this.schedule(30000);
+    }
+  }
   broadcast() {
     const s = this.s,
       sockets = this.sockets(),
       master = this.master(),
       obs = sockets.some((ws) => ws.deserializeAttachment()?.kind === "widget");
+    const desktop = this.desktop()?.deserializeAttachment();
+    const engine =
+      s.output === "desktop"
+        ? (desktop?.trackId === s.queue[0]?.id ? desktop?.engine : null) ||
+          "waiting"
+        : null;
+    const site = this.sockets().some(
+      (ws) => ws.deserializeAttachment().kind === "panel",
+    );
     const {
       widgetKey,
       cache,
@@ -136,11 +174,13 @@ export class Room extends DurableObject<Env> {
           ws.send(
             JSON.stringify({
               active: ws === master,
+              site,
+              repeat: !!s.desktopRepeat,
               id: t?.id,
               video: t?.video,
               title: t?.title,
               desktop: !!t?.desktop,
-              paused: s.paused || s.panic,
+              paused: !!(s.paused || s.panic),
               volume: s.cfg.volume,
               mute: s.cfg.mute || s.panic,
               pos: s.pos,
@@ -150,7 +190,7 @@ export class Room extends DurableObject<Env> {
           continue;
         }
         if (a.kind === "widget") {
-          ws.send(JSON.stringify(safeWidget(s, !!master)));
+          ws.send(JSON.stringify({ ...safeWidget(s, !!master), engine }));
           continue;
         }
         if (!this.allowed(a.user) || a.expires <= Date.now()) {
@@ -168,10 +208,12 @@ export class Room extends DurableObject<Env> {
             owner,
             moderators: owner ? moderators : [],
             widgetKey: owner ? widgetKey : undefined,
+            engine,
             device: {
               paired: !!this.device.hash,
               online: !!this.desktop(),
               last: this.device.last,
+              count: this.device.catalog?.length || 0,
             },
             master: ws === master,
             obs,
@@ -216,7 +258,7 @@ export class Room extends DurableObject<Env> {
   async sync(force = false) {
     const s = this.s;
     try {
-      await this.twitch.sync(!!this.master() && s.verified, force);
+      await this.twitch.sync(this.receiving() && s.verified, force);
       if (s.active) {
         s.status.twitch = s.verified ? "on" : "limited";
         s.status.error = "";
@@ -458,6 +500,7 @@ export class Room extends DurableObject<Env> {
           await this.saveDevice();
         }
         if (kind === "panel" || desktop) {
+          await this.availability();
           await this.schedule(60000);
           if (s.active) {
             await this.sync();
@@ -495,6 +538,13 @@ export class Room extends DurableObject<Env> {
           )
             s.pos = Math.min(s.queue[0]?.seconds || 1e7, Math.max(0, d.pos));
           s.output = d.value;
+          const selected = this.desktop();
+          if (selected)
+            selected.serializeAttachment({
+              ...selected.deserializeAttachment(),
+              engine: null,
+              trackId: null,
+            });
           await this.persist();
         } else {
           if (d.a === "pair" && !/^[a-f0-9]{64}$/.test(d.hash))
@@ -504,6 +554,7 @@ export class Room extends DurableObject<Env> {
           for (const socket of this.ctx.getWebSockets("desktop"))
             socket.close(4003, "Revoked");
         }
+        await this.availability();
         this.broadcast();
         await this.schedule(100);
         return json({ revision: s.revision });
@@ -561,6 +612,7 @@ export class Room extends DurableObject<Env> {
       }
       this.added = s.history.length - n;
       await this.persist();
+      await this.availability();
       await this.after();
       return json({
         revision: s.revision,
@@ -597,7 +649,10 @@ export class Room extends DurableObject<Env> {
           !m.catalog.every(
             (e: any) =>
               Array.isArray(e) &&
-              e.length === 2 &&
+              e.length === 3 &&
+              Number.isSafeInteger(e[2]) &&
+              e[2] >= 0 &&
+              e[2] <= 86400 &&
               typeof e[0] === "string" &&
               /^[a-f0-9]{64}$/.test(e[0]) &&
               typeof e[1] === "string" &&
@@ -605,12 +660,99 @@ export class Room extends DurableObject<Env> {
           )
         )
           return;
+        while (
+          new TextEncoder().encode(JSON.stringify(m.catalog)).length > 118000
+        )
+          m.catalog.splice(-10);
         this.device.catalog = m.catalog;
         await this.saveDevice();
         this.broadcast();
         return;
       }
-      if (!t || ws !== this.master() || s.paused) return;
+      if (ws !== this.master()) return;
+      if (ws === this.desktop()) {
+        if (m.id !== t?.id || m.video !== t?.video || m.seek !== s.seek) return;
+        if (m.a) {
+          if (
+            s.panic &&
+            ["toggle", "prev", "next", "ended", "failed"].includes(m.a)
+          )
+            return;
+          const n = s.history.length;
+          if (m.a === "failed") {
+            if (!t || !["missing", "format", "unsupported"].includes(m.reason))
+              return;
+            t.reason =
+              m.reason === "missing"
+                ? "Файл отсутствует в библиотеке Desktop"
+                : m.reason === "format"
+                  ? "Desktop: формат или кодек не поддерживается"
+                  : "Для этого источника нужен браузер";
+            finish(s, t, "Ошибка воспроизведения", true);
+            if (t.rid && !s.cfg.refund) s.billing[t.rid].state = "Вручную";
+          } else {
+            if (
+              ![
+                "toggle",
+                "next",
+                "prev",
+                "up",
+                "down",
+                "mute",
+                "ended",
+              ].includes(m.a)
+            )
+              return;
+            if (m.a === "ended" && (!t || s.paused || s.desktopRepeat)) return;
+            await action(
+              s,
+              { a: m.a, id: t?.id, video: t?.video },
+              this.youtube,
+              false,
+            );
+          }
+          if (m.a !== "failed" || !t?.bg) background(s);
+          else s.paused = true;
+          this.added = s.history.length - n;
+          await this.persist();
+          await this.availability();
+          this.broadcast();
+          await this.schedule(100);
+          return;
+        }
+        if (
+          !t ||
+          !["playing", "paused", "loading", "buffering", "network"].includes(
+            m.engine,
+          )
+        )
+          return;
+        const a = ws.deserializeAttachment();
+        let changed = a.engine !== m.engine || a.trackId !== t.id;
+        ws.serializeAttachment({ ...a, engine: m.engine, trackId: t.id });
+        if (
+          Number.isSafeInteger(m.seconds) &&
+          m.seconds > 0 &&
+          m.seconds <= 86400 &&
+          t.seconds !== m.seconds
+        ) {
+          t.seconds = m.seconds;
+          changed = true;
+        }
+        if (Number.isFinite(m.value))
+          s.pos = Math.max(0, Math.min(m.value, t.seconds || 1e7));
+        if (changed) {
+          await this.availability();
+          this.broadcast();
+        }
+        if (m.engine !== "playing" && m.engine !== "paused") return;
+      }
+      if (
+        !t ||
+        (s.paused && ws !== this.desktop()) ||
+        (ws === this.desktop() && s.paused && m.engine !== "paused")
+      )
+        return;
       if (
         m.id !== t.id ||
         m.video !== t.video ||
@@ -620,7 +762,7 @@ export class Room extends DurableObject<Env> {
         return;
       s.pos = Math.floor(Math.min(t.seconds || 1e7, Math.max(0, m.value)));
       if (s.pos > 0) s.failures = 0;
-      if (!t.started) {
+      if (!t.started && !s.paused) {
         t.started = now();
         t.status = "Воспроизводится";
         await this.persist();
@@ -642,7 +784,7 @@ export class Room extends DurableObject<Env> {
     await this.serialize(async () => {
       await this.load();
       this.broadcast();
-      if (!this.master()) await this.schedule(1000);
+      await this.availability();
     });
   }
   async webSocketError(ws: WebSocket) {
@@ -668,7 +810,7 @@ export class Room extends DurableObject<Env> {
         if (s.active) {
           if (kind === rewardEvent) {
             const accepting = s.cfg.accepting;
-            s.cfg.accepting = recover || (accepting && !!this.master());
+            s.cfg.accepting = recover || (accepting && this.receiving());
             await tw.receive(event, this.youtube);
             s.cfg.accepting = accepting;
           } else if (kind === chatEvent) await tw.command(event, this.youtube);
@@ -679,6 +821,9 @@ export class Room extends DurableObject<Env> {
       if (rows.results.length === 3) await this.schedule(200);
       const n = s.history.length,
         before = s.queue[0]?.id;
+      await this.availability();
+      if (this.device.until > Date.now())
+        await this.schedule(this.device.until - Date.now());
       if (this.master()) background(s);
       let changed = before !== s.queue[0]?.id;
       this.added = s.history.length - n;

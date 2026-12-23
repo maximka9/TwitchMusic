@@ -254,7 +254,7 @@ export class Youtube {
   constructor(
     public s: Data,
     private key: string,
-    private catalog: string[][] = [],
+    private catalog: [string, string, number][] = [],
   ) {}
   async get(method: string, params: Record<string, string>) {
     if (method === "videos") {
@@ -357,19 +357,30 @@ export class Youtube {
         choices.length === 1,
         choices.length ? "Уточните название трека" : "Нет в библиотеке Desktop",
       );
-      const [video, title] = choices[0];
+      const [video, title, seconds] = choices[0];
+      if (base.rid && seconds) {
+        ensure(
+          !this.s.cfg.minimum || seconds >= this.s.cfg.minimum,
+          "Слишком короткий трек",
+        );
+        ensure(
+          !this.s.cfg.maximum || seconds <= this.s.cfg.maximum,
+          "Слишком длинный трек",
+        );
+      }
       const track: Data = {
         ...base,
         video,
         title,
         local: true,
         desktop: true,
-        seconds: 0,
+        seconds,
         channel: "Desktop",
         views: 0,
       };
       check(this.s, track);
       if (base.rid && ["Все", "Поиск"].includes(this.s.cfg.review)) {
+        track.choices = [];
         track.status = "На проверке";
         this.s.pending.push(track);
       } else enqueue(this.s, track, base.place);

@@ -624,10 +624,12 @@ function Controls() {
             "Повтор",
             Repeat1,
             () => {
+              if (cloud && s.output === "desktop")
+                return void api("desktopRepeat");
               repeat = !repeat;
               send({});
             },
-            repeat,
+            cloud && s.output === "desktop" ? !!s.desktopRepeat : repeat,
           )}
           {button("−10 сек", RotateCcw, () => t && jump(s.pos - 10))}
           {button("Предыдущий", SkipBack, () => api("prev"))}
@@ -777,7 +779,7 @@ function row(x: any, i: number, mode: string, list = "") {
           Запрос «{x.query}»
           {[x, ...x.choices].map((v: any, n: number) => (
             <div className="row" key={n}>
-              <a href={url(v)} target="_blank">
+              <a href={v.desktop ? undefined : url(v)} target="_blank">
                 {v.title}
               </a>
               <button onClick={() => api("approve", { id, index: n })}>
@@ -818,11 +820,13 @@ function row(x: any, i: number, mode: string, list = "") {
               const name = prompt("Название плейлиста");
               if (name) api("list", { id, name });
             })}
-            <a href={url(x)} target="_blank">
-              <ExternalLink size={16} />
-            </a>
+            {!x.desktop && (
+              <a href={url(x)} target="_blank">
+                <ExternalLink size={16} />
+              </a>
+            )}
             {button("Копировать", Copy, () =>
-              copy(new URL(url(x), location.href).href),
+              copy(x.desktop ? x.title : new URL(url(x), location.href).href),
             )}
           </>
         )}
@@ -954,7 +958,7 @@ function Add() {
       <button className="primary" disabled={busy}>
         {busy ? "…" : <Plus />}
       </button>
-      <label title="Локальный файл">
+      <label hidden={cloud && s.output === "desktop"} title="Локальный файл">
         <FileAudio />
         <input
           hidden
@@ -1185,6 +1189,12 @@ function SettingsPage() {
               <>
                 <h3>CAMCA Music Desktop</h3>
                 <p>
+                  В библиотеке {s.device?.count || 0} треков. Выберите папку или
+                  добавьте разрешённый поток в трее. На сайте и в Twitch укажите
+                  название. Для YouTube выберите браузер. OBS должен захватывать
+                  звук приложения или рабочего стола только один раз.
+                </p>
+                <p>
                   {s.device?.online ? "Desktop подключён" : "Desktop отключён"}{" "}
                   · Последнее подключение{" "}
                   {s.device?.last
@@ -1195,14 +1205,22 @@ function SettingsPage() {
                   Источник воспроизведения{" "}
                   <select
                     value={s.output || "browser"}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (
+                        e.target.value === "desktop" &&
+                        q.some((x) => !x.desktop) &&
+                        !confirm(
+                          "В очереди есть треки для браузера. Desktop пропустит их с возвратом согласно настройкам. Продолжить?",
+                        )
+                      )
+                        return;
                       api("output", {
                         value: e.target.value,
                         id: t?.id,
                         seek: s.seek,
                         pos: s.pos,
-                      })
-                    }
+                      });
+                    }}
                   >
                     <option value="browser">Браузер · YouTube</option>
                     <option value="desktop">Desktop · аудио</option>
@@ -1490,7 +1508,9 @@ function Card({ data, preview = false }: any) {
         animationDuration: w.duration + "ms",
       }}
     >
-      {w.mode == "С клипом" && x.video && <Player clip x={x} />}
+      {w.mode == "С клипом" && !(cloud && x.local) && x.video && (
+        <Player clip x={x} />
+      )}
       <div
         className="row"
         style={{ flexDirection: w.vertical ? "column" : "row" }}
@@ -2040,6 +2060,7 @@ function App() {
         if (
           !s.master &&
           !s.paused &&
+          (!s.engine || s.engine === "playing") &&
           runningSince &&
           connection?.readyState === 1
         ) {
@@ -2249,6 +2270,22 @@ function App() {
             {s.device?.online ? "подключён" : "отключён"}
           </p>
         )}
+        {s.engine && t && (
+          <small role="status">
+            {
+              (
+                {
+                  playing: "Играет",
+                  paused: "Пауза",
+                  loading: "Загрузка",
+                  buffering: "Буферизация",
+                  network: "Ошибка сети · повтор подключения",
+                  waiting: "Ожидание плеера",
+                } as Record<string, string>
+              )[s.engine]
+            }
+          </small>
+        )}
         {s.status.offline && <p role="alert">Основной плеер отключён</p>}
         {s.status.outage && (
           <p role="alert">
@@ -2326,9 +2363,11 @@ function App() {
                   </div>
                   {t && (
                     <div className="row wrap">
-                      <a href={url(t)} target="_blank">
-                        Оригинал ↗
-                      </a>
+                      {!t.desktop && (
+                        <a href={url(t)} target="_blank">
+                          Оригинал ↗
+                        </a>
+                      )}
                       <button onClick={() => api("refund", { id: t.id })}>
                         Пропустить с возвратом
                       </button>

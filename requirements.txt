@@ -42,3 +42,4 @@ websockets==17.4
 socksio==1.0.0
 python-socks==3.2.2
 PySide6-Addons==6.12.1
+mutagen==1.48.1
