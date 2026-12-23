@@ -150,9 +150,6 @@ export async function action(s: Data, d: Data, yt: Youtube, owner: boolean) {
         s.seekSource = "";
       }
       break;
-    case "desktopRepeat":
-      s.desktopRepeat = !s.desktopRepeat;
-      break;
     case "widget":
       ensure(!s.panic);
       c.hidden = !c.hidden;
@@ -363,7 +360,6 @@ export function background(s: Data) {
     for (let i = 0; i < songs.length; i++) {
       const index = (s.index || 0) % songs.length;
       s.index = index + 1;
-      if (!!songs[index].desktop !== (s.output === "desktop")) continue;
       try {
         replay(s, songs[index], "end", true);
         return;
