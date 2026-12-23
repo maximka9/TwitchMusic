@@ -35,6 +35,15 @@ const redirect = (location: string, cookies: string[]) => {
 };
 export class Room extends DurableObject<Env> {
   s!: Data;
+  device: Data = {};
+  async saveDevice() {
+    await this.ctx.storage.put("desktop", this.device);
+  }
+  desktop() {
+    return this.sockets().find(
+      (ws) => ws.deserializeAttachment()?.kind === "desktop",
+    );
+  }
   tail: Promise<any> = Promise.resolve();
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.tail.then(fn);
@@ -68,6 +77,7 @@ export class Room extends DurableObject<Env> {
       pos.revision === state.revision
     )
       state.pos = pos.pos;
+    this.device = (await this.ctx.storage.get<Data>("desktop")) || {};
     this.s = state;
   }
   async widgetKey() {
@@ -82,7 +92,7 @@ export class Room extends DurableObject<Env> {
     return new Twitch(this.s, this.env, this.ctx.storage);
   }
   get youtube() {
-    return new Youtube(this.s, this.env.YOUTUBE_KEY);
+    return new Youtube(this.s, this.env.YOUTUBE_KEY, this.device.catalog);
   }
   sockets() {
     return this.ctx.getWebSockets().filter((ws) => ws.readyState === 1);
@@ -93,6 +103,7 @@ export class Room extends DurableObject<Env> {
     );
   }
   master() {
+    if (this.s.output === "desktop") return this.desktop();
     const panels = this.sockets().filter((ws) => {
       const a = ws.deserializeAttachment();
       return (
@@ -120,6 +131,24 @@ export class Room extends DurableObject<Env> {
     for (const ws of sockets) {
       const a = ws.deserializeAttachment();
       try {
+        if (a.kind === "desktop") {
+          const t = s.queue[0];
+          ws.send(
+            JSON.stringify({
+              active: ws === master,
+              id: t?.id,
+              video: t?.video,
+              title: t?.title,
+              desktop: !!t?.desktop,
+              paused: s.paused || s.panic,
+              volume: s.cfg.volume,
+              mute: s.cfg.mute || s.panic,
+              pos: s.pos,
+              seek: s.seek,
+            }),
+          );
+          continue;
+        }
         if (a.kind === "widget") {
           ws.send(JSON.stringify(safeWidget(s, !!master)));
           continue;
@@ -139,6 +168,11 @@ export class Room extends DurableObject<Env> {
             owner,
             moderators: owner ? moderators : [],
             widgetKey: owner ? widgetKey : undefined,
+            device: {
+              paired: !!this.device.hash,
+              online: !!this.desktop(),
+              last: this.device.last,
+            },
             master: ws === master,
             obs,
             full: full(s),
@@ -370,7 +404,18 @@ export class Room extends DurableObject<Env> {
       }
       const widget =
         u.pathname === "/ws" && u.searchParams.get("widget") === "1";
-      if (!widget && !this.allowed(user))
+      const desktop =
+        u.pathname === "/ws" && u.searchParams.get("desktop") === "1";
+      if (desktop) {
+        const token = req.headers.get("Authorization") || "";
+        if (
+          widget ||
+          !/^Bearer [a-f0-9]{64}$/.test(token) ||
+          (await digest(token.slice(7))) !== this.device.hash
+        )
+          return error("Device", 403);
+      }
+      if (!desktop && !widget && !this.allowed(user))
         return error("Войдите через Twitch", 403);
       if (u.pathname === "/session") return json({ owner });
       if (u.pathname === "/logout") {
@@ -391,11 +436,13 @@ export class Room extends DurableObject<Env> {
           return error("Widget", 403);
         const pair = new WebSocketPair(),
           ws = pair[1];
-        const kind = widget
-          ? "widget"
-          : u.searchParams.has("compact")
-            ? "compact"
-            : "panel";
+        const kind = desktop
+          ? "desktop"
+          : widget
+            ? "widget"
+            : u.searchParams.has("compact")
+              ? "compact"
+              : "panel";
         this.ctx.acceptWebSocket(ws, [kind]);
         ws.serializeAttachment({
           kind,
@@ -404,7 +451,13 @@ export class Room extends DurableObject<Env> {
           at: Date.now(),
           expires: Number(req.headers.get("X-Expires")),
         });
-        if (kind === "panel") {
+        if (desktop) {
+          for (const old of this.ctx.getWebSockets("desktop"))
+            if (old !== ws) old.close(4002, "Replaced");
+          this.device.last = Date.now();
+          await this.saveDevice();
+        }
+        if (kind === "panel" || desktop) {
           await this.schedule(60000);
           if (s.active) {
             await this.sync();
@@ -426,10 +479,35 @@ export class Room extends DurableObject<Env> {
       if (
         ["ended", "failed"].includes(d.a) &&
         (!this.master() ||
-          this.master().deserializeAttachment().session !==
+          this.master()?.deserializeAttachment().session !==
             req.headers.get("X-Session"))
       )
         return error("Нет активного плеера", 403);
+      if (["pair", "unpair", "output"].includes(d.a)) {
+        if (!owner) return error("Только владелец", 403);
+        if (d.a === "output") {
+          if (!["browser", "desktop"].includes(d.value))
+            return error("Источник");
+          if (
+            d.id === s.queue[0]?.id &&
+            d.seek === s.seek &&
+            Number.isFinite(d.pos)
+          )
+            s.pos = Math.min(s.queue[0]?.seconds || 1e7, Math.max(0, d.pos));
+          s.output = d.value;
+          await this.persist();
+        } else {
+          if (d.a === "pair" && !/^[a-f0-9]{64}$/.test(d.hash))
+            return error("Неверный код");
+          this.device = d.a === "pair" ? { hash: d.hash } : {};
+          await this.saveDevice();
+          for (const socket of this.ctx.getWebSockets("desktop"))
+            socket.close(4003, "Revoked");
+        }
+        this.broadcast();
+        await this.schedule(100);
+        return json({ revision: s.revision });
+      }
       if (d.a === "rotate") {
         if (!owner) return error("Только владелец", 403);
         const key = random();
@@ -496,13 +574,43 @@ export class Room extends DurableObject<Env> {
     });
   }
   async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) {
-    if (typeof data !== "string" || data.length > 500) return;
+    if (
+      typeof data !== "string" ||
+      data.length >
+        (ws.deserializeAttachment()?.kind === "desktop" ? 100000 : 500)
+    )
+      return;
     return this.serialize(async () => {
       await this.load();
       const s = this.s,
         t = s.queue[0];
+      let m;
+      try {
+        m = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (!m || typeof m !== "object") return;
+      if (ws === this.desktop() && Array.isArray(m.catalog)) {
+        if (
+          m.catalog.length > 500 ||
+          !m.catalog.every(
+            (e: any) =>
+              Array.isArray(e) &&
+              e.length === 2 &&
+              typeof e[0] === "string" &&
+              /^[a-f0-9]{64}$/.test(e[0]) &&
+              typeof e[1] === "string" &&
+              e[1].length <= 100,
+          )
+        )
+          return;
+        this.device.catalog = m.catalog;
+        await this.saveDevice();
+        this.broadcast();
+        return;
+      }
       if (!t || ws !== this.master() || s.paused) return;
-      const m = JSON.parse(data);
       if (
         m.id !== t.id ||
         m.video !== t.video ||
@@ -609,7 +717,11 @@ export class Room extends DurableObject<Env> {
         await this.schedule(60000);
         for (const ws of this.sockets()) {
           const a = ws.deserializeAttachment();
-          if (a.kind !== "widget" && a.expires <= Date.now()) ws.close(4001);
+          if (
+            !["desktop", "widget"].includes(a.kind) &&
+            a.expires <= Date.now()
+          )
+            ws.close(4001);
         }
       }
     });

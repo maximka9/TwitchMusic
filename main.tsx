@@ -940,7 +940,11 @@ function Add() {
         required
         className="grow"
         name="query"
-        placeholder="Ссылка YouTube или название трека"
+        placeholder={
+          s.output === "desktop"
+            ? "Название из библиотеки Desktop"
+            : "Ссылка YouTube или название трека"
+        }
       />
       <select name="place">
         <option value="end">В конец</option>
@@ -1179,6 +1183,50 @@ function SettingsPage() {
             </p>
             {s.owner && (
               <>
+                <h3>CAMCA Music Desktop</h3>
+                <p>
+                  {s.device?.online ? "Desktop подключён" : "Desktop отключён"}{" "}
+                  · Последнее подключение{" "}
+                  {s.device?.last
+                    ? new Date(s.device.last).toLocaleString()
+                    : "—"}
+                </p>
+                <label>
+                  Источник воспроизведения{" "}
+                  <select
+                    value={s.output || "browser"}
+                    onChange={(e) =>
+                      api("output", {
+                        value: e.target.value,
+                        id: t?.id,
+                        seek: s.seek,
+                        pos: s.pos,
+                      })
+                    }
+                  >
+                    <option value="browser">Браузер · YouTube</option>
+                    <option value="desktop">Desktop · аудио</option>
+                  </select>
+                </label>
+                <button
+                  onClick={() => {
+                    const hash = prompt(
+                      "Вставьте код только из своего приложения CAMCA Music Desktop. Устройство получит управление воспроизведением.",
+                    );
+                    if (hash) api("pair", { hash: hash.trim() });
+                  }}
+                >
+                  Подключить Desktop
+                </button>
+                {s.device?.paired && (
+                  <button
+                    onClick={() =>
+                      confirm("Отозвать доступ Desktop?") && api("unpair")
+                    }
+                  >
+                    Отключить устройство
+                  </button>
+                )}
                 <p>Награда Twitch · {s.rewardId}</p>
                 <button
                   className="primary"
@@ -2195,6 +2243,12 @@ function App() {
             </>
           )}
         </header>
+        {cloud && s.output === "desktop" && (
+          <p>
+            Воспроизведение через Desktop ·{" "}
+            {s.device?.online ? "подключён" : "отключён"}
+          </p>
+        )}
         {s.status.offline && <p role="alert">Основной плеер отключён</p>}
         {s.status.outage && (
           <p role="alert">
@@ -2215,7 +2269,9 @@ function App() {
         <div className={home ? "grid" : "secondary"}>
           <div className="mainplayer">
             <section className="playing">
-              {t && s.master ? (
+              {cloud && t?.desktop && s.output !== "desktop" ? (
+                <p>Выберите Desktop для этого трека</p>
+              ) : t && s.master ? (
                 s.status.outage && !t.local ? (
                   <p>Плеер приостановлен</p>
                 ) : (
