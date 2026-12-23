@@ -50,6 +50,7 @@ declare global {
   }
 }
 import { media } from "./cloud/browser";
+import { Playback } from "./cloud/playback";
 import { commandHelp, settingHelp } from "./setting-help";
 const cloud = import.meta.env.MODE === "cloud";
 let connection: WebSocket | undefined,
@@ -57,7 +58,9 @@ let connection: WebSocket | undefined,
   lastPosition = 0,
   runningSince = 0;
 const publicView = location.pathname == "/widget",
+  playerView = cloud && location.pathname !== "/compact",
   compact = location.pathname == "/compact";
+let playback: Playback | undefined;
 if (location.hash && (!cloud || publicView)) {
   sessionStorage.keyToken = location.hash.slice(1);
   history.replaceState(null, "", location.pathname);
@@ -440,6 +443,106 @@ function Player({ x, clip = false }: any) {
   }, [pos, paused]);
   return <div ref={ref} className="video" />;
 }
+const playbackLabels: Record<string, string> = {
+  idle: "Очередь пуста",
+  waiting: "Ожидание подключения или освобождения плеера",
+  ready: "Готов к воспроизведению",
+  loading: "Загрузка",
+  playing: "Воспроизводится",
+  buffering: "Буферизация",
+  paused: "Пауза",
+  hidden: "Поставлено на паузу, пока плеер вне поля зрения",
+  blocked: "Браузер заблокировал автозапуск. Нажмите «Воспроизвести».",
+  ended: "Трек завершён",
+  error: "Ошибка плеера. Подробности в диагностике.",
+};
+function updatePlayback() {
+  playback?.update(
+    {
+      track: t,
+      playerKey: s.playerKey,
+      paused: !!(s.paused || s.status?.outage),
+      pos: s.pos ?? 0,
+      seek: s.seek,
+      seekSource: s.seekSource,
+      sound: { volume: c.volume ?? 0, mute: c.mute || s.panic },
+    },
+    source,
+  );
+}
+function CloudPlayer() {
+  const host = useRef<HTMLDivElement>(null);
+  const iframe = useRef<HTMLDivElement>(null);
+  const [, render] = useState(0);
+  useEffect(() => {
+    const player = new Playback(host.current!, iframe.current!, {
+      loadApi: yt,
+      state: (data) => {
+        if (connection?.readyState === WebSocket.OPEN)
+          connection.send(JSON.stringify(data));
+      },
+      tick: (track, value, seek) =>
+        void api("tick", { id: track.id, video: track.video, value, seek }),
+      report: async (a, track, playerKey, code) =>
+        publicView
+          ? (() => {
+              if (connection?.readyState !== 1) return false;
+              if (a === "ended" || a === "failed")
+                connection.send(
+                  JSON.stringify({
+                    type: "event",
+                    a,
+                    id: track.id,
+                    video: track.video,
+                    playerKey,
+                    code,
+                    seek: s.seek,
+                  }),
+                );
+              return false;
+            })()
+          : !!(await api(a, {
+              id: track.id,
+              video: track.video,
+              playerKey,
+              code,
+            })),
+      changed: () => render((n) => n + 1),
+      repeat: () => !!s.repeatTrack,
+      scrubbing: () => scrubbing,
+    });
+    playback = player;
+    engine = {
+      volume: (sound: Sound) =>
+        player.volume({ volume: sound.volume, mute: sound.mute || s.panic }),
+      seek: (value: number) => player.seek(value),
+      play: () => player.play(true),
+      pause: () => player.pause(),
+    };
+    updatePlayback();
+    return () => {
+      playback = undefined;
+      engine = null;
+      player.dispose();
+    };
+  }, []);
+  return (
+    <div
+      hidden={
+        !s.master ||
+        !t ||
+        (publicView && t.local && (s.hidden || s.widget.mode !== "С клипом"))
+      }
+    >
+      <div className="player-window-media" ref={host}>
+        <div ref={iframe} />
+      </div>
+      {playback?.state === "blocked" && (
+        <button onClick={() => playback?.play(true)}>Воспроизвести</button>
+      )}
+    </div>
+  );
+}
 function Progress() {
   const track = t;
   const max = track?.seconds || 1;
@@ -450,7 +553,7 @@ function Progress() {
         id: track?.id,
         video: track?.video,
         value: n,
-        source: engine ? source : "",
+        source: engine && (!cloud || s.master) ? source : "",
       }),
     (n) => {
       scrubbing = true;
@@ -606,7 +709,7 @@ function Controls() {
       value,
       id: t.id,
       video: t.video,
-      source: engine ? source : "",
+      source: engine && (!cloud || s.master) ? source : "",
     });
   }
   return (
@@ -624,16 +727,18 @@ function Controls() {
             "Повтор",
             Repeat1,
             () => {
+              if (cloud) return void api("repeatTrack");
               repeat = !repeat;
               send({});
             },
-            repeat,
+            cloud ? !!s.repeatTrack : repeat,
           )}
           {button("−10 сек", RotateCcw, () => t && jump(s.pos - 10))}
           {button("Предыдущий", SkipBack, () => api("prev"))}
           <button
             className="round"
             onClick={() => {
+              if (playerView && s.master && s.paused) return engine?.play();
               if (s.paused) engine?.play();
               api("toggle");
             }}
@@ -1096,7 +1201,13 @@ function fields(
     <div className="fields">
       {keys.map((k) => {
         const val = obj[k],
-          help = settingHelp[action][k],
+          help =
+            cloud && action === "widgetStyle" && k === "mode"
+              ? settingHelp.widgetStyle.mode.replace(
+                  "«С клипом» показывает видео без звука.",
+                  "В режиме OBS видео YouTube всегда видно.",
+                )
+              : settingHelp[action][k],
           helpId = help ? `help-${action}-${k}` : undefined,
           change = (v: any) => {
             if (
@@ -1442,7 +1553,7 @@ function Card({ data, preview = false }: any) {
         animationDuration: w.duration + "ms",
       }}
     >
-      {w.mode == "С клипом" && x.video && <Player clip x={x} />}
+      {!cloud && w.mode == "С клипом" && x.video && <Player clip x={x} />}
       <div
         className="row"
         style={{ flexDirection: w.vertical ? "column" : "row" }}
@@ -1487,6 +1598,49 @@ function Editor() {
   return (
     <>
       <section>
+        {cloud && (
+          <>
+            <label>
+              Источник воспроизведения{" "}
+              <select
+                disabled={!s.owner}
+                value={s.output || "browser"}
+                onChange={(e) =>
+                  api("output", {
+                    value: e.target.value,
+                    id: t?.id,
+                    pos: s.pos,
+                    seek: s.seek,
+                  })
+                }
+              >
+                <option value="browser">Браузер</option>
+                <option value="obs">OBS</option>
+              </select>
+            </label>
+            <p>
+              OBS · {s.obs ? "подключён" : "отключён"} ·{" "}
+              {s.status.offline
+                ? "Нет плеера"
+                : playbackLabels[s.playback?.state] || "Ожидание трека"}{" "}
+              · YouTube {s.playback?.yt ?? "—"}
+            </p>
+            <p>
+              Скопируйте ссылку в один источник «Браузер» OBS (640 × 600).
+              Отключите выгрузку невидимого источника и обновление при смене
+              сцены. Включите управление звуком через OBS. В расширенных
+              свойствах аудио выберите «Мониторинг и вывод». Исключите
+              устройство мониторинга из захвата рабочего стола.
+            </p>
+            <p>
+              YouTube требует видимого видео даже при выключенной карточке. Не
+              обрезайте и не закрывайте плеер. Если автозапуск заблокирован,
+              откройте «Взаимодействовать» в OBS и нажмите «Воспроизвести».
+              Файлы из браузера сайта недоступны в OBS. Без подключения приём
+              заказов остановится через 30 секунд.
+            </p>
+          </>
+        )}
         <div className="row wrap">
           <button
             className="primary"
@@ -1906,6 +2060,25 @@ const nav: any[] = [
   ["statistics", "Статистика", ChartColumn],
   ["settings", "Настройки", Settings],
 ];
+function SkipDialog() {
+  if (!s.prompt || s.prompt !== t?.id) return null;
+  return (
+    <div className="modal">
+      <section>
+        <h2>Пропустить трек?</h2>
+        {[
+          ["refund", "Вернуть баллы"],
+          ["skip", "Без возврата"],
+          ["cancel", "Отмена"],
+        ].map(([a, label]) => (
+          <button key={a} onClick={() => api(a, { id: t.id })}>
+            {label}
+          </button>
+        ))}
+      </section>
+    </div>
+  );
+}
 function App() {
   const [login, setLogin] = useState(false);
   const [page, set] = useState(location.pathname.slice(1)),
@@ -1945,12 +2118,19 @@ function App() {
         (cloud ? "wss://" : "ws://") +
           location.host +
           "/ws" +
-          (publicView ? "?widget=1" : compact ? "?compact=1" : ""),
+          (publicView
+            ? "?widget=1"
+            : playerView
+              ? "?player=1"
+              : compact
+                ? "?compact=1"
+                : ""),
         cloud && publicView ? [sessionStorage.keyToken] : [],
       );
       connection = ws;
       ws.onopen = () => {
         if (!cloud && !publicView) ws.send(sessionStorage.keyToken);
+        if (playerView) playback?.note("WebSocket подключён");
       };
       ws.onmessage = (e) => {
         const data = JSON.parse(e.data);
@@ -1965,19 +2145,33 @@ function App() {
             data.pos !== 0
           )
             data.pos = s.pos;
-          if (s.queue?.[0]?.id !== data.queue?.[0]?.id || s.seek !== data.seek)
+          if (
+            data.queue &&
+            (s.queue?.[0]?.id !== data.queue[0]?.id ||
+              s.queue?.[0]?.video !== data.queue[0]?.video ||
+              s.seek !== data.seek)
+          )
             lastTick = 0;
           lastPosition = data.pos;
           runningSince = performance.now();
         }
         s = { ...s, ...data };
-        c = s.cfg || {};
+        c = s.cfg || s.sound || {};
         q = s.queue || [];
         t = q[0];
+        if (data.queue) updatePlayback();
         off(false);
         render({});
       };
-      ws.onclose = () => {
+      ws.onerror = () => playback?.note("Ошибка WebSocket");
+      ws.onclose = (event) => {
+        if (playerView) {
+          s.master = false;
+          s.playerKey = null;
+          lastTick = 0;
+          playback?.note("WebSocket закрыт · " + event.code);
+          playback?.disconnected();
+        }
         off(true);
         if (!quitting.current)
           setTimeout(
@@ -1988,10 +2182,27 @@ function App() {
     }
     connect();
     if (cloud) {
+      if (playerView) {
+        window.addEventListener("offline", () => {
+          playback?.note("Сеть отключена");
+          playback?.disconnected();
+          connection?.close();
+        });
+        window.addEventListener("pagehide", () => {
+          quitting.current = true;
+          playback?.disconnected();
+          connection?.close();
+        });
+        window.addEventListener("pageshow", (event) => {
+          if (!event.persisted) return;
+          quitting.current = false;
+          if (connection?.readyState !== WebSocket.OPEN) void connect();
+        });
+      }
       window.setInterval(() => {
         if (
           !s.master &&
-          !s.paused &&
+          s.playing &&
           runningSince &&
           connection?.readyState === 1
         ) {
@@ -2045,7 +2256,13 @@ function App() {
     set(v);
     window.scrollTo(0, 0);
   }
-  if (publicView) return offline ? null : <Card data={s} />;
+  if (publicView)
+    return (
+      <>
+        {cloud && <CloudPlayer />}
+        {!offline && <Card data={s} />}
+      </>
+    );
   if (exited)
     return (
       <div className="empty">
@@ -2080,7 +2297,8 @@ function App() {
       </div>
     );
   }
-  if (offline)
+
+  if (offline && !(playerView && s.cfg))
     return (
       <div className="empty">
         <AudioLines />
@@ -2195,7 +2413,16 @@ function App() {
             </>
           )}
         </header>
-        {s.status.offline && <p role="alert">Основной плеер отключён</p>}
+        {s.status.offline && (
+          <p role="alert">
+            {cloud
+              ? "Подключите выбранный источник воспроизведения."
+              : "Основной плеер отключён"}
+          </p>
+        )}
+        {cloud && s.playback && !s.playing && (
+          <p role="status">{playbackLabels[s.playback.state]}</p>
+        )}
         {s.status.outage && (
           <p role="alert">
             YouTube недоступен. Приём приостановлен.{" "}
@@ -2215,7 +2442,8 @@ function App() {
         <div className={home ? "grid" : "secondary"}>
           <div className="mainplayer">
             <section className="playing">
-              {t && s.master ? (
+              {playerView && <CloudPlayer />}
+              {t && s.master && !cloud ? (
                 s.status.outage && !t.local ? (
                   <p>Плеер приостановлен</p>
                 ) : (
@@ -2223,6 +2451,7 @@ function App() {
                 )
               ) : (
                 home &&
+                !(cloud && s.master && t) &&
                 !compact && (
                   <div className="art">
                     <div className="disc">
@@ -2328,22 +2557,7 @@ function App() {
           </section>
         </div>
       )}
-      {!exitDialog && s.prompt && s.prompt == t?.id && (
-        <div className="modal">
-          <section>
-            <h2>Пропустить трек?</h2>
-            {[
-              ["refund", "Вернуть баллы"],
-              ["skip", "Без возврата"],
-              ["cancel", "Отмена"],
-            ].map(([a, label]) => (
-              <button key={a} onClick={() => api(a, { id: t.id })}>
-                {label}
-              </button>
-            ))}
-          </section>
-        </div>
-      )}
+      {!exitDialog && <SkipDialog />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

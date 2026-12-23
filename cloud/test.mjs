@@ -227,9 +227,16 @@ test("Pages middleware, D1, real hibernating WebSockets and webhook challenge", 
         .replace(/^\uFEFF/, "")
         .trim(),
     );
+    const seed = state();
+    seed.queue = Array.from({ length: 11 }, (_, i) => ({
+      ...track(),
+      id: "order-" + i,
+      video: "video-" + i,
+      rid: "rid-" + i,
+    }));
     await db
       .prepare("INSERT INTO state VALUES(1,?)")
-      .bind(JSON.stringify(state()))
+      .bind(JSON.stringify(seed))
       .run();
     await db
       .prepare("INSERT INTO sessions VALUES(?,?,?)")
@@ -315,10 +322,13 @@ test("Pages middleware, D1, real hibernating WebSockets and webhook challenge", 
       ws.accept();
       return first;
     }
-    const a = await connect("/ws", { cookie }),
-      b = await connect("/ws", { cookie });
+    const panel = await connect("/ws", { cookie });
+    const a = await connect("/ws?player=1", { cookie }),
+      b = await connect("/ws?player=1", { cookie });
+    assert(!panel.master);
     assert(a.master);
     assert(!b.master);
+    assert.equal(b.playerKey, null);
     assert.equal(
       (await req("/ws?widget=1", { headers: { Upgrade: "websocket", origin } }))
         .status,
@@ -329,6 +339,113 @@ test("Pages middleware, D1, real hibernating WebSockets and webhook challenge", 
     });
     assert.equal(widget.cfg, undefined);
     assert.equal(widget.widgetKey, undefined);
+    const command = (d) =>
+      req("/api", {
+        method: "POST",
+        headers: { cookie, origin },
+        body: JSON.stringify(d),
+      });
+    assert.equal(
+      (await command({ a: "ended", id: "order-0", video: "video-0" })).status,
+      403,
+    );
+    const obs = sockets[3];
+    const nextObs = () =>
+      new Promise((resolve) =>
+        obs.addEventListener("message", function read(e) {
+          const data = JSON.parse(e.data);
+          if (data.master) {
+            obs.removeEventListener("message", read);
+            resolve(data);
+          }
+        }),
+      );
+    const active = nextObs();
+    assert.equal((await command({ a: "output", value: "obs" })).status, 200);
+    const view = await active;
+    assert.equal(view.queue[0].rid, undefined);
+    assert.equal(
+      (
+        await command({
+          a: "ended",
+          id: "order-0",
+          video: "video-0",
+          playerKey: a.playerKey,
+        })
+      ).status,
+      403,
+    );
+    const sendObs = (data) =>
+      obs.send(
+        JSON.stringify({
+          id: "order-0",
+          video: "video-0",
+          playerKey: view.playerKey,
+          seek: view.seek,
+          ...data,
+        }),
+      );
+    const playing = nextObs();
+    sendObs({ type: "playback", state: "playing", visibility: "visible" });
+    await playing;
+    const started = nextObs();
+    sendObs({ value: 12 });
+    await started;
+    const advanced = nextObs();
+    sendObs({ type: "event", a: "ended" });
+    sendObs({ type: "event", a: "ended" });
+    assert.equal((await advanced).track.id, "order-1");
+    assert.equal(
+      (await command({ a: "output", value: "browser" })).status,
+      200,
+    );
+    for (let i = 1; i < 10; i++) {
+      const event = {
+        a: "ended",
+        id: "order-" + i,
+        video: "video-" + i,
+        playerKey: a.playerKey,
+      };
+      assert.equal((await command(event)).status, 200);
+      assert.equal((await (await command(event)).json()).stale, true);
+    }
+    assert.equal(
+      (await db.prepare("SELECT count(*) n FROM history").first()).n,
+      10,
+    );
+    assert.equal((await command({ a: "refund", id: "order-10" })).status, 200);
+    const settled = JSON.parse(
+      (await db.prepare("SELECT data FROM state").first()).data,
+    );
+    assert.equal(settled.billing["rid-0"].target, "FULFILLED");
+    assert.equal(settled.billing["rid-10"].target, "CANCELED");
+    assert.equal(settled.queue.length, 0);
+    const promoted = new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Standby player was not promoted")),
+        4000,
+      );
+      sockets[2].addEventListener("message", function check(e) {
+        if (JSON.parse(e.data).master) {
+          clearTimeout(timer);
+          sockets[2].removeEventListener("message", check);
+          resolve(JSON.parse(e.data).playerKey);
+        }
+      });
+    });
+    sockets[1].close();
+    assert.notEqual(await promoted, a.playerKey);
+    assert.equal(
+      (
+        await command({
+          a: "ended",
+          id: "order-0",
+          video: "video-0",
+          playerKey: a.playerKey,
+        })
+      ).status,
+      403,
+    );
     const rotate = await req("/api", {
       method: "POST",
       headers: { cookie, origin },
@@ -359,7 +476,7 @@ test("Pages middleware, D1, real hibernating WebSockets and webhook challenge", 
       12,
     );
   } finally {
-    for (const ws of sockets) ws.close();
+    for (const ws of sockets) if (ws.readyState === 1) ws.close();
     await mf.dispose();
   }
 });
