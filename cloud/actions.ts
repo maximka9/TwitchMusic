@@ -154,9 +154,6 @@ export async function action(s: Data, d: Data, yt: Youtube, owner: boolean) {
       ensure(!s.panic);
       c.hidden = !c.hidden;
       break;
-    case "repeatTrack":
-      s.repeatTrack = !s.repeatTrack;
-      break;
     case "up":
     case "down":
       c.volume = Math.max(0, Math.min(100, c.volume + (a === "up" ? 5 : -5)));

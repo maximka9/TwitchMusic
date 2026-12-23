@@ -58,8 +58,7 @@ export class Room extends DurableObject<Env> {
     ).results.map((r) => JSON.parse(r.data));
     state.defaultWidget = defaults;
     state.status ??= { twitch: "off", youtube: "limited", error: "" };
-    state.widgetKey ??= await this.widgetKey("widget");
-    state.obsKey = await this.widgetKey("obs");
+    state.widgetKey ??= await this.widgetKey();
     const pos = await this.ctx.storage.get<Data>("position");
     if (
       pos &&
@@ -69,14 +68,13 @@ export class Room extends DurableObject<Env> {
       pos.revision === state.revision
     )
       state.pos = pos.pos;
-    state.graceUntil = (await this.ctx.storage.get<number>("graceUntil")) || 0;
     this.s = state;
   }
-  async widgetKey(name: string) {
-    let key = await this.ctx.storage.get<string>(name);
+  async widgetKey() {
+    let key = await this.ctx.storage.get<string>("widget");
     if (!key) {
       key = random();
-      await this.ctx.storage.put(name, key);
+      await this.ctx.storage.put("widget", key);
     }
     return key;
   }
@@ -97,60 +95,21 @@ export class Room extends DurableObject<Env> {
   master() {
     const panels = this.sockets().filter((ws) => {
       const a = ws.deserializeAttachment();
-      return this.s.output === "obs"
-        ? a?.kind === "widget" && !!a.playerKey
-        : a?.kind === "player" &&
-            this.allowed(a.user) &&
-            a.expires > Date.now();
-    });
-    return panels.sort((a, b) => {
-      const first = a.deserializeAttachment();
-      const second = b.deserializeAttachment();
       return (
-        first.at - second.at || first.playerKey.localeCompare(second.playerKey)
+        a?.kind === "panel" && this.allowed(a.user) && a.expires > Date.now()
       );
-    })[0];
-  }
-  receiving() {
-    return this.available() || Date.now() < (this.s.graceUntil || 0);
-  }
-  available() {
-    return (
-      !!this.master() &&
-      !["blocked", "hidden", "error"].includes(this.playback()?.state)
-    );
-  }
-  async availability() {
-    if (this.available()) {
-      if (this.s.graceUntil) await this.ctx.storage.delete("graceUntil");
-      this.s.graceUntil = 0;
-    } else if (!this.s.graceUntil) {
-      this.s.graceUntil = Date.now() + 30000;
-      await this.ctx.storage.put("graceUntil", this.s.graceUntil);
-      await this.schedule(30000);
-    }
-  }
-  playback() {
-    const a = this.master()?.deserializeAttachment();
-    const state = a?.playback;
-    return state?.id === this.s.queue[0]?.id &&
-      state?.video === this.s.queue[0]?.video
-      ? state
-      : undefined;
+    });
+    return panels.sort(
+      (a, b) => a.deserializeAttachment().at - b.deserializeAttachment().at,
+    )[0];
   }
   broadcast() {
     const s = this.s,
       sockets = this.sockets(),
       master = this.master(),
-      obs = sockets.some((ws) => {
-        const a = ws.deserializeAttachment();
-        return a?.kind === "widget" && !!a.playerKey;
-      });
-    const playback = this.playback();
-    const playing = !!playback?.playing && !s.paused && !s.status.outage;
+      obs = sockets.some((ws) => ws.deserializeAttachment()?.kind === "widget");
     const {
       widgetKey,
-      obsKey,
       cache,
       rewardSync,
       defaultWidget,
@@ -162,23 +121,7 @@ export class Room extends DurableObject<Env> {
       const a = ws.deserializeAttachment();
       try {
         if (a.kind === "widget") {
-          const view = safeWidget(s, !!master);
-          const active = ws === master;
-          ws.send(
-            JSON.stringify({
-              ...view,
-              playing,
-              master: active,
-              playerKey: active ? a.playerKey : null,
-              queue: active && s.queue.length ? [view.track] : [],
-              sound: active
-                ? { volume: s.cfg.volume, mute: s.cfg.mute || s.panic }
-                : null,
-              repeatTrack: !!s.repeatTrack,
-              seek: s.seek,
-              paused: s.paused || s.status.outage,
-            }),
-          );
+          ws.send(JSON.stringify(safeWidget(s, !!master)));
           continue;
         }
         if (!this.allowed(a.user) || a.expires <= Date.now()) {
@@ -195,11 +138,8 @@ export class Room extends DurableObject<Env> {
             history: historyChanged ? s.history : undefined,
             owner,
             moderators: owner ? moderators : [],
-            widgetKey: owner ? obsKey : undefined,
+            widgetKey: owner ? widgetKey : undefined,
             master: ws === master,
-            playerKey: ws === master ? a.playerKey : null,
-            playback: playback ?? null,
-            playing,
             obs,
             full: full(s),
             quota: quota(s),
@@ -212,8 +152,7 @@ export class Room extends DurableObject<Env> {
     }
   }
   async persist(eventId?: string) {
-    const { history, defaultWidget, widgetKey, obsKey, graceUntil, ...state } =
-      this.s;
+    const { history, defaultWidget, widgetKey, ...state } = this.s;
     state.revision = ++this.s.revision;
     const db = this.env.DB;
     const queries = [
@@ -243,7 +182,7 @@ export class Room extends DurableObject<Env> {
   async sync(force = false) {
     const s = this.s;
     try {
-      await this.twitch.sync(this.receiving() && s.verified, force);
+      await this.twitch.sync(!!this.master() && s.verified, force);
       if (s.active) {
         s.status.twitch = s.verified ? "on" : "limited";
         s.status.error = "";
@@ -448,19 +387,15 @@ export class Room extends DurableObject<Env> {
       if (u.pathname === "/ws") {
         if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket")
           return error("WS", 426);
-        const protocol = req.headers.get("Sec-WebSocket-Protocol");
-        const obs = widget && protocol === s.obsKey;
-        if (widget && !obs && protocol !== s.widgetKey)
+        if (widget && req.headers.get("Sec-WebSocket-Protocol") !== s.widgetKey)
           return error("Widget", 403);
         const pair = new WebSocketPair(),
           ws = pair[1];
         const kind = widget
           ? "widget"
-          : u.searchParams.has("player")
-            ? "player"
-            : u.searchParams.has("compact")
-              ? "compact"
-              : "panel";
+          : u.searchParams.has("compact")
+            ? "compact"
+            : "panel";
         this.ctx.acceptWebSocket(ws, [kind]);
         ws.serializeAttachment({
           kind,
@@ -468,15 +403,19 @@ export class Room extends DurableObject<Env> {
           session: req.headers.get("X-Session"),
           at: Date.now(),
           expires: Number(req.headers.get("X-Expires")),
-          playerKey: kind === "player" || obs ? random() : undefined,
         });
-        await this.availability();
-        await this.schedule(s.active ? 100 : 60000);
+        if (kind === "panel") {
+          await this.schedule(60000);
+          if (s.active) {
+            await this.sync();
+            await this.persist();
+          }
+        }
         this.broadcast();
         return new Response(null, {
           status: 101,
           webSocket: pair[0],
-          headers: widget ? { "Sec-WebSocket-Protocol": protocol! } : {},
+          headers: widget ? { "Sec-WebSocket-Protocol": s.widgetKey } : {},
         });
       }
       if (u.pathname !== "/api") return error("Not found", 404);
@@ -484,35 +423,20 @@ export class Room extends DurableObject<Env> {
       if (raw.length > 32000) return error("Слишком большой запрос");
       const d = JSON.parse(raw);
       if (typeof d.a !== "string") return error("Нет команды");
-      if (["ended", "failed"].includes(d.a) || d.playerKey !== undefined) {
-        const player = this.master()?.deserializeAttachment();
-        if (
-          !player ||
-          player.kind === "widget" ||
-          player.session !== req.headers.get("X-Session") ||
-          player.playerKey !== d.playerKey
-        )
-          return error("Нет активного плеера", 403);
-        const track = s.queue[0];
-        if (!track || d.id !== track.id || d.video !== track.video)
-          return json({ revision: s.revision, stale: true });
-        if (
-          d.a === "failed" &&
-          !track.local &&
-          ![2, 100, 101, 150].includes(d.code)
-        )
-          return error("Код не завершает заказ");
-      }
+      if (
+        ["ended", "failed"].includes(d.a) &&
+        (!this.master() ||
+          this.master().deserializeAttachment().session !==
+            req.headers.get("X-Session"))
+      )
+        return error("Нет активного плеера", 403);
       if (d.a === "rotate") {
         if (!owner) return error("Только владелец", 403);
         const key = random();
         await this.ctx.storage.put("widget", key);
         s.widgetKey = key;
-        s.obsKey = random();
-        await this.ctx.storage.put("obs", s.obsKey);
         for (const ws of this.ctx.getWebSockets("widget"))
           ws.close(4003, "Link revoked");
-        await this.availability();
         this.broadcast();
         return json({ revision: s.revision });
       }
@@ -548,24 +472,7 @@ export class Room extends DurableObject<Env> {
           await this.twitch.subscribe();
           s.cfg.chat = old;
         }
-        if (d.a === "output") {
-          ensure(owner && ["browser", "obs"].includes(d.value));
-          if (
-            d.id === s.queue[0]?.id &&
-            d.seek === s.seek &&
-            this.playback()?.playing &&
-            Number.isFinite(d.pos)
-          )
-            s.pos = Math.max(0, Math.min(d.pos, s.queue[0]?.seconds || 1e7));
-          const old = this.master();
-          if (old)
-            old.serializeAttachment({
-              ...old.deserializeAttachment(),
-              playback: null,
-            });
-          s.output = d.value;
-          await this.availability();
-        } else await action(s, d, this.youtube, owner);
+        await action(s, d, this.youtube, owner);
         background(s);
       } catch (e) {
         previous.cache = s.cache;
@@ -576,12 +483,7 @@ export class Room extends DurableObject<Env> {
       }
       this.added = s.history.length - n;
       await this.persist();
-      if (["ended", "failed", "output"].includes(d.a)) {
-        this.broadcast();
-        await this.schedule(100);
-      } else {
-        await this.after();
-      }
+      await this.after();
       return json({
         revision: s.revision,
         message:
@@ -599,84 +501,8 @@ export class Room extends DurableObject<Env> {
       await this.load();
       const s = this.s,
         t = s.queue[0];
-      if (ws !== this.master()) return;
-      let m;
-      try {
-        m = JSON.parse(data);
-      } catch {
-        return;
-      }
-      if (!m || typeof m !== "object") return;
-      if (m.type === "event") {
-        const a = ws.deserializeAttachment();
-        if (
-          a.kind !== "widget" ||
-          !t ||
-          (t.local && m.a === "failed") ||
-          m.playerKey !== a.playerKey ||
-          m.id !== t.id ||
-          m.video !== t.video ||
-          m.seek !== s.seek ||
-          !["ended", "failed"].includes(m.a) ||
-          (m.a === "failed" && ![2, 100, 101, 150].includes(m.code)) ||
-          (m.a === "ended" &&
-            ((!t.started && a.playedId !== t.id) || s.paused || s.repeatTrack))
-        )
-          return;
-        const n = s.history.length;
-        await action(
-          s,
-          { a: m.a, id: t.id, video: t.video, code: m.code },
-          this.youtube,
-          false,
-        );
-        background(s);
-        this.added = s.history.length - n;
-        await this.persist();
-        this.broadcast();
-        await this.schedule(100);
-        return;
-      }
-      if (m.type === "playback") {
-        if (m.id !== (t?.id ?? null) || m.video !== (t?.video ?? null)) return;
-        if (
-          ![
-            "playing",
-            "buffering",
-            "paused",
-            "hidden",
-            "blocked",
-            "ready",
-            "ended",
-            "loading",
-            "error",
-            "waiting",
-            "idle",
-          ].includes(m.state)
-        )
-          return;
-        const a = ws.deserializeAttachment();
-        ws.serializeAttachment({
-          ...a,
-          playedId: m.state === "playing" ? t?.id : a.playedId,
-          playback: {
-            id: m.id,
-            video: m.video,
-            state: m.state,
-            playing:
-              m.state === "playing" &&
-              (!!t?.local || m.visibility === "visible"),
-            visibility: m.visibility === "visible" ? "visible" : "hidden",
-            yt: Number.isInteger(m.yt) ? m.yt : null,
-          },
-        });
-        const recovering = !!s.graceUntil;
-        await this.availability();
-        if (recovering && !s.graceUntil && s.active) await this.schedule(100);
-        this.broadcast();
-        return;
-      }
-      if (!t || s.paused || !this.playback()?.playing) return;
+      if (!t || ws !== this.master() || s.paused) return;
+      const m = JSON.parse(data);
       if (
         m.id !== t.id ||
         m.video !== t.video ||
@@ -707,8 +533,8 @@ export class Room extends DurableObject<Env> {
     if (ws.readyState !== 3) ws.close();
     await this.serialize(async () => {
       await this.load();
-      await this.availability();
       this.broadcast();
+      if (!this.master()) await this.schedule(1000);
     });
   }
   async webSocketError(ws: WebSocket) {
@@ -734,7 +560,7 @@ export class Room extends DurableObject<Env> {
         if (s.active) {
           if (kind === rewardEvent) {
             const accepting = s.cfg.accepting;
-            s.cfg.accepting = recover || (accepting && this.receiving());
+            s.cfg.accepting = recover || (accepting && !!this.master());
             await tw.receive(event, this.youtube);
             s.cfg.accepting = accepting;
           } else if (kind === chatEvent) await tw.command(event, this.youtube);
@@ -748,8 +574,6 @@ export class Room extends DurableObject<Env> {
       if (this.master()) background(s);
       let changed = before !== s.queue[0]?.id;
       this.added = s.history.length - n;
-      if (!this.available() && s.graceUntil > Date.now())
-        await this.schedule(s.graceUntil - Date.now());
       if (s.active) {
         const prev = s.rewardSync;
         await this.sync();
